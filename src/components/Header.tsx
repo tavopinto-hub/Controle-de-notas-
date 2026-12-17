@@ -84,16 +84,25 @@ export const Header: React.FC<HeaderProps> = ({
           {/* Google Sheets Modal Button */}
           <button
             onClick={onOpenSheetsModal}
-            className="flex-1 sm:flex-initial flex items-center justify-center space-x-1.5 px-3 py-2.5 sm:py-2 bg-emerald-400 hover:bg-emerald-300 active:bg-emerald-500 border-2 border-zinc-900 text-zinc-950 text-xs font-black uppercase tracking-wider shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition active:translate-x-0.5 active:translate-y-0.5 min-h-[44px] sm:min-h-0 cursor-pointer"
-            title="Sincronizar Google Sheets"
+            className={`flex-1 sm:flex-initial flex items-center justify-center space-x-1.5 px-3 py-2.5 sm:py-2 border-2 border-zinc-900 text-zinc-950 text-xs font-black uppercase tracking-wider shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition active:translate-x-0.5 active:translate-y-0.5 min-h-[44px] sm:min-h-0 cursor-pointer ${
+              isSheetsConnected
+                ? 'bg-emerald-400 hover:bg-emerald-300 active:bg-emerald-500'
+                : 'bg-amber-300 hover:bg-amber-200 active:bg-amber-400'
+            }`}
+            title={
+              isSheetsConnected
+                ? 'Google Sheets conectado em 2 vias (App ↔ Planilha)'
+                : 'Leitura ativa. Clique para conectar gravação do App na planilha'
+            }
           >
             <FileSpreadsheet className="w-4 h-4 text-zinc-950 flex-shrink-0" />
-            <span className="inline text-[11px] sm:text-xs">Sheets</span>
+            <span className="inline text-[11px] sm:text-xs">
+              {isSheetsConnected ? 'Sheets 2-Vias' : 'Conectar Sheets'}
+            </span>
             <span
               className={`w-2.5 h-2.5 rounded-full border border-zinc-900 flex-shrink-0 ${
-                isSheetsConnected ? 'bg-emerald-950' : 'bg-amber-300 animate-pulse'
+                isSheetsConnected ? 'bg-emerald-950' : 'bg-rose-600 animate-ping'
               }`}
-              title={isSheetsConnected ? 'Conectado ao Google Sheets (2 vias)' : 'Clique para conectar ao Google Sheets'}
             />
           </button>
 

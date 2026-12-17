@@ -1737,11 +1737,65 @@ app.post("/api/sheets/append", async (req, res) => {
   }
 });
 
-// Endpoint: Read rows from Google Sheet (supports OAuth API v4, Apps Script WebApp, and Public GViz)
+// Helper: Extract gid from spreadsheet URL (defaults to "0")
+function extractGidFromUrl(url?: string): string {
+  if (!url) return '0';
+  const match = String(url).match(/[?&#]gid=([0-9]+)/);
+  return match ? match[1] : '0';
+}
+
+// Helper: RFC-4180 CSV parser preserving multiline quoted fields
+function parseCsvToMatrix(csvText: string): any[][] {
+  const rows: any[][] = [];
+  let currentRow: string[] = [];
+  let currentField = '';
+  let inQuotes = false;
+
+  const cleanText = csvText.replace(/^\uFEFF/, '');
+  for (let i = 0; i < cleanText.length; i++) {
+    const ch = cleanText[i];
+    const next = cleanText[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        currentField += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        currentField += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        currentRow.push(currentField);
+        currentField = '';
+      } else if (ch === '\n') {
+        currentRow.push(currentField);
+        rows.push(currentRow);
+        currentRow = [];
+        currentField = '';
+      } else if (ch !== '\r') {
+        currentField += ch;
+      }
+    }
+  }
+
+  if (currentField.length > 0 || currentRow.length > 0) {
+    currentRow.push(currentField);
+    rows.push(currentRow);
+  }
+
+  return rows;
+}
+
+// Endpoint: Read rows from Google Sheet (supports OAuth API v4, Apps Script WebApp, Public CSV Export, and Public GViz)
 app.post("/api/sheets/read", async (req, res) => {
   try {
-    const { spreadsheetId, accessToken, webAppUrl, sheetName = "Página1" } = req.body;
-    const cleanId = extractCleanSpreadsheetId(spreadsheetId);
+    const { spreadsheetId, spreadsheetUrl, accessToken, webAppUrl, sheetName = "Página1" } = req.body;
+    const cleanId = extractCleanSpreadsheetId(spreadsheetId || spreadsheetUrl);
+    const gid = extractGidFromUrl(spreadsheetUrl);
     if (!cleanId && !webAppUrl) {
       return res.status(400).json({ success: false, error: "spreadsheetId não informado." });
     }
@@ -1769,7 +1823,7 @@ app.post("/api/sheets/read", async (req, res) => {
       } catch (oauthErr: any) {
         const msg = String(oauthErr?.message || '');
         if (msg.includes('401') || msg.includes('invalid_grant') || msg.includes('Unauthenticated')) {
-          console.warn('[Sheets Read OAuth] Token expirado, tentando WebApp/GViz...');
+          console.warn('[Sheets Read OAuth] Token expirado, tentando WebApp/CSV...');
         } else {
           console.warn('[Sheets Read OAuth Warning]:', msg);
         }
@@ -1793,10 +1847,32 @@ app.post("/api/sheets/read", async (req, res) => {
       }
     }
 
-    // 3. Priority 3: Public GViz endpoint (only works if spreadsheet is shared as "Anyone with the link")
+    // 3. Priority 3: Google Sheets CSV Export (preserves ALL rows and text-typed currency values like "R$ 4.400")
     if (rawMatrix.length === 0 && cleanId) {
       try {
-        const gvizUrl = `https://docs.google.com/spreadsheets/d/${cleanId}/gviz/tq?tqx=out:json`;
+        const csvUrl = `https://docs.google.com/spreadsheets/d/${cleanId}/export?format=csv&gid=${encodeURIComponent(gid)}`;
+        const csvRes = await fetch(csvUrl, { redirect: 'follow' });
+        if (csvRes.ok) {
+          const contentType = (csvRes.headers.get('content-type') || '').toLowerCase();
+          const csvText = await csvRes.text();
+          const looksLikeHtml = contentType.includes('text/html') || csvText.trim().startsWith('<');
+          if (!looksLikeHtml && csvText.trim().length > 0) {
+            const parsedMatrix = parseCsvToMatrix(csvText);
+            if (parsedMatrix.length > 0) {
+              rawMatrix = parsedMatrix;
+              source = 'csv';
+            }
+          }
+        }
+      } catch (csvError) {
+        console.warn("CSV read skipped or failed:", csvError);
+      }
+    }
+
+    // 4. Priority 4: Public GViz endpoint fallback
+    if (rawMatrix.length === 0 && cleanId) {
+      try {
+        const gvizUrl = `https://docs.google.com/spreadsheets/d/${cleanId}/gviz/tq?tqx=out:json&gid=${encodeURIComponent(gid)}`;
         const gvizRes = await fetch(gvizUrl, { redirect: 'follow' });
         if (gvizRes.ok) {
           const text = await gvizRes.text();
@@ -1845,7 +1921,7 @@ app.post("/api/sheets/read", async (req, res) => {
       source,
       rows: rawMatrix,
       count: Math.max(0, rawMatrix.length - 1),
-      message: `Planilha lida com sucesso via ${source === 'oauth' ? 'Google API' : source === 'webapp' ? 'Apps Script' : 'Planilha Pública'}.`
+      message: `Planilha lida com sucesso via ${source === 'oauth' ? 'Google API' : source === 'webapp' ? 'Apps Script' : 'Planilha Google'}.`
     });
 
   } catch (error: any) {

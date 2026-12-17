@@ -2,15 +2,53 @@ import { CommissionRecord, StatusNF, StatusPagamento } from '../types';
 
 export const parsePtBrNumber = (val: any): number => {
   if (typeof val === 'number') return isNaN(val) ? 0 : val;
-  if (!val) return 0;
-  const str = String(val).replace(/[R$\s%]/g, '').trim();
+  if (val === null || val === undefined) return 0;
+
+  // Strip currency codes/symbols (R$, US$, BRL, USD, EUR, $, €, spaces, leading apostrophe)
+  let str = String(val)
+    .replace(/^'+/, '')
+    .replace(/R\$|US\$|BRL|USD|EUR|[$€£%]/gi, '')
+    .replace(/[\s\u00A0]/g, '')
+    .trim();
+
   if (!str) return 0;
-  if (str.includes(',') && str.includes('.')) {
-    return parseFloat(str.replace(/\./g, '').replace(',', '.')) || 0;
+
+  str = str.replace(/[^0-9,.-]/g, '');
+  if (!str || str === '-' || str === '.' || str === ',') return 0;
+
+  const hasComma = str.includes(',');
+  const hasDot = str.includes('.');
+
+  if (hasComma && hasDot) {
+    // Last separator determines decimal mark:
+    // "88.888,89" -> comma after dot -> PT-BR
+    // "88,888.89" -> dot after comma -> EN
+    if (str.lastIndexOf(',') > str.lastIndexOf('.')) {
+      return parseFloat(str.replace(/\./g, '').replace(',', '.')) || 0;
+    }
+    return parseFloat(str.replace(/,/g, '')) || 0;
   }
-  if (str.includes(',')) {
+
+  if (hasComma) {
+    const parts = str.split(',');
+    if (parts.length > 2) {
+      return parseFloat(str.replace(/,/g, '')) || 0;
+    }
     return parseFloat(str.replace(',', '.')) || 0;
   }
+
+  if (hasDot) {
+    // In Brazilian spreadsheets, "4.400", "17.600", or "1.000.000" uses "." as thousands separator
+    if (/^-?\d{1,3}(\.\d{3})+$/.test(str)) {
+      return parseFloat(str.replace(/\./g, '')) || 0;
+    }
+    const parts = str.split('.');
+    if (parts.length > 2) {
+      return parseFloat(str.replace(/\./g, '')) || 0;
+    }
+    return parseFloat(str) || 0;
+  }
+
   return parseFloat(str) || 0;
 };
 
@@ -67,6 +105,8 @@ export function parseSheetMatrixToRecords(rows: any[][]): CommissionRecord[] {
     }
     return 0;
   })();
+
+  const occurrenceCounter = new Map<string, number>();
 
   for (let i = startIndex; i < rows.length; i++) {
     const row = rows[i] || [];
@@ -130,12 +170,16 @@ export function parseSheetMatrixToRecords(rows: any[][]): CommissionRecord[] {
     const statusPagamento: StatusPagamento = isPaid ? 'Pago' : 'Aguardando';
     const clienteDisplay = clube || atleta || 'Márcio Bittencourt Sports';
 
-    const fingerprint = `${dataVenc}_${valor}_${cleanTextKey(clube)}_${cleanTextKey(atleta)}_${parcelaAtual}/${totalParcelas}_${cleanTextKey(tipoContrato)}`;
-    const resolvedId = rowId || `sheet-${simpleHash(fingerprint)}-${i}`;
+    // Occurrence-based deterministic ID (stable even if rows above are inserted or deleted)
+    const naturalFp = `${dataVenc}_${cleanTextKey(clube)}_${cleanTextKey(atleta)}_${parcelaAtual}/${totalParcelas}_${cleanTextKey(tipoContrato)}_${cleanTextKey(obs.slice(0, 24))}`;
+    const occ = occurrenceCounter.get(naturalFp) || 0;
+    occurrenceCounter.set(naturalFp, occ + 1);
+
+    const resolvedId = rowId || `sheet-${simpleHash(naturalFp)}-${occ}`;
 
     records.push({
       id: resolvedId,
-      numeroContrato: `CT-MBS-${String(i + 1).padStart(3, '0')}`,
+      numeroContrato: `CT-MBS-${String(records.length + 1).padStart(3, '0')}`,
       clienteNome: clienteDisplay,
       clube: clube || '-',
       atleta: atleta || '-',
@@ -164,21 +208,18 @@ export function parseSheetMatrixToRecords(rows: any[][]): CommissionRecord[] {
 }
 
 /**
- * Merges records imported from Google Sheets into current App records without duplicating
- * and while reflecting edits/additions made directly in Google Sheets.
+ * Merges records imported from Google Sheets into current App records without duplicating,
+ * while repairing previously zeroed Sheet records and reflecting edits/additions from Google Sheets.
  */
 export function mergeSheetRecordsWithAppRecords(
   appRecords: CommissionRecord[],
   sheetRecords: CommissionRecord[]
-): { merged: CommissionRecord[]; addedCount: number; updatedCount: number; hasChanges: boolean } {
+): { merged: CommissionRecord[]; addedCount: number; updatedCount: number; removedIds: string[]; hasChanges: boolean } {
   if (!sheetRecords.length) {
-    return { merged: appRecords, addedCount: 0, updatedCount: 0, hasChanges: false };
+    return { merged: appRecords, addedCount: 0, updatedCount: 0, removedIds: [], hasChanges: false };
   }
 
-  const byId = new Map<string, CommissionRecord>();
-  const byFingerprint = new Map<string, CommissionRecord>();
-
-  const buildFingerprint = (r: CommissionRecord) => {
+  const buildStrictFingerprint = (r: CommissionRecord) => {
     const dt = (r.dataVencimentoNF || '').substring(0, 7);
     const val = Math.round((r.valorComissao || 0) * 100);
     const club = cleanTextKey(r.clube || r.clienteNome);
@@ -188,27 +229,90 @@ export function mergeSheetRecordsWithAppRecords(
     return `${dt}|${val}|${club}|${ath}|${parc}|${tipo}`;
   };
 
+  const buildLooseFingerprint = (r: CommissionRecord) => {
+    const dt = (r.dataVencimentoNF || '').substring(0, 10);
+    const val = Math.round((r.valorComissao || 0) * 100);
+    const club = cleanTextKey(r.clube || r.clienteNome);
+    const ath = cleanTextKey(r.atleta);
+    const parc = `${r.parcelaAtual || 1}/${r.totalParcelas || 1}`;
+    return `${dt}|${val}|${club}|${ath}|${parc}`;
+  };
+
+  const buildNaturalKeyNoVal = (r: CommissionRecord) => {
+    const dt = (r.dataVencimentoNF || '').substring(0, 7);
+    const club = cleanTextKey(r.clube || r.clienteNome);
+    const ath = cleanTextKey(r.atleta);
+    const parc = `${r.parcelaAtual || 1}/${r.totalParcelas || 1}`;
+    return `${dt}|${club}|${ath}|${parc}`;
+  };
+
+  // Clone App records and track natural key frequencies
   const result = appRecords.map((r) => ({ ...r }));
+  const matchedAppIds = new Set<string>();
+
+  const appNaturalCount = new Map<string, number>();
+  const sheetNaturalCount = new Map<string, number>();
   result.forEach((r) => {
-    byId.set(r.id, r);
-    byFingerprint.set(buildFingerprint(r), r);
+    const nk = buildNaturalKeyNoVal(r);
+    appNaturalCount.set(nk, (appNaturalCount.get(nk) || 0) + 1);
   });
+  sheetRecords.forEach((r) => {
+    const nk = buildNaturalKeyNoVal(r);
+    sheetNaturalCount.set(nk, (sheetNaturalCount.get(nk) || 0) + 1);
+  });
+
+  const findMatchingAppRecord = (sRec: CommissionRecord): CommissionRecord | undefined => {
+    // 1. Exact ID match (ID_APP or deterministic sheet id)
+    const byIdMatch = result.find((r) => r.id === sRec.id && !matchedAppIds.has(r.id));
+    if (byIdMatch) return byIdMatch;
+
+    // 2. Strict fingerprint match (includes value + tipo)
+    const strictFp = buildStrictFingerprint(sRec);
+    const byStrictMatch = result.find((r) => !matchedAppIds.has(r.id) && buildStrictFingerprint(r) === strictFp);
+    if (byStrictMatch) return byStrictMatch;
+
+    // 3. Loose fingerprint match (same date, value, clube, atleta, parcela; ignores blank/edited tipoContrato)
+    const looseFp = buildLooseFingerprint(sRec);
+    const byLooseMatch = result.find((r) => !matchedAppIds.has(r.id) && buildLooseFingerprint(r) === looseFp);
+    if (byLooseMatch) return byLooseMatch;
+
+    // 4. Repair corrupted 0-value records OR unambiguous 1-to-1 value edit
+    const nk = buildNaturalKeyNoVal(sRec);
+    const zeroRepairMatch = result.find(
+      (r) => !matchedAppIds.has(r.id) && buildNaturalKeyNoVal(r) === nk && (r.valorComissao || 0) === 0 && (sRec.valorComissao || 0) > 0
+    );
+    if (zeroRepairMatch) return zeroRepairMatch;
+
+    if (appNaturalCount.get(nk) === 1 && sheetNaturalCount.get(nk) === 1) {
+      const singleNaturalMatch = result.find((r) => !matchedAppIds.has(r.id) && buildNaturalKeyNoVal(r) === nk);
+      if (singleNaturalMatch) return singleNaturalMatch;
+    }
+
+    return undefined;
+  };
 
   let addedCount = 0;
   let updatedCount = 0;
 
   for (const sRec of sheetRecords) {
-    const existing = byId.get(sRec.id) || byFingerprint.get(buildFingerprint(sRec));
+    const existing = findMatchingAppRecord(sRec);
 
     if (existing) {
-      // Check if Google Sheet row introduced meaningful updates
+      matchedAppIds.add(existing.id);
+
+      const sheetVal = sRec.valorComissao || 0;
+      const appVal = existing.valorComissao || 0;
+      const shouldUpdateVal =
+        (sheetVal > 0 && Math.abs(appVal - sheetVal) > 0.01) ||
+        (appVal === 0 && sheetVal === 0 ? false : Math.abs(appVal - sheetVal) > 0.01 && sheetVal > 0);
+
       const changed =
         existing.statusNF !== sRec.statusNF ||
         (sRec.numeroNF && existing.numeroNF !== sRec.numeroNF) ||
         existing.statusPagamento !== sRec.statusPagamento ||
         (sRec.pagoOuNao && existing.pagoOuNao !== sRec.pagoOuNao) ||
         (sRec.dataPagamento && existing.dataPagamento !== sRec.dataPagamento) ||
-        Math.abs((existing.valorComissao || 0) - (sRec.valorComissao || 0)) > 0.01 ||
+        shouldUpdateVal ||
         (sRec.dataVencimentoNF && existing.dataVencimentoNF !== sRec.dataVencimentoNF) ||
         (sRec.clube && sRec.clube !== '-' && existing.clube !== sRec.clube) ||
         (sRec.atleta && sRec.atleta !== '-' && existing.atleta !== sRec.atleta) ||
@@ -221,7 +325,12 @@ export function mergeSheetRecordsWithAppRecords(
         existing.statusPagamento = sRec.statusPagamento;
         existing.pagoOuNao = sRec.pagoOuNao;
         existing.dataPagamento = sRec.dataPagamento || (sRec.statusPagamento === 'Pago' ? existing.dataPagamento : '');
-        existing.valorComissao = sRec.valorComissao;
+        if (sheetVal > 0 || appVal === 0) {
+          existing.valorComissao = sheetVal;
+          if (!existing.valorBaseContrato || existing.percentualComissao === 100) {
+            existing.valorBaseContrato = sheetVal;
+          }
+        }
         existing.dataVencimentoNF = sRec.dataVencimentoNF || existing.dataVencimentoNF;
         existing.clube = sRec.clube !== '-' ? sRec.clube : existing.clube;
         existing.atleta = sRec.atleta !== '-' ? sRec.atleta : existing.atleta;
@@ -235,17 +344,34 @@ export function mergeSheetRecordsWithAppRecords(
       }
     } else {
       result.unshift(sRec);
-      byId.set(sRec.id, sRec);
-      byFingerprint.set(buildFingerprint(sRec), sRec);
+      matchedAppIds.add(sRec.id);
       addedCount++;
     }
   }
 
+  // Clean up any leftover 0-value duplicate records when a positive record exists for the same (month|club|ath|parc)
+  const positiveNaturalKeys = new Set<string>();
+  result.forEach((r) => {
+    if ((r.valorComissao || 0) > 0) {
+      positiveNaturalKeys.add(buildNaturalKeyNoVal(r));
+    }
+  });
+
+  const removedIds: string[] = [];
+  const cleanedResult = result.filter((r) => {
+    if ((r.valorComissao || 0) === 0 && positiveNaturalKeys.has(buildNaturalKeyNoVal(r))) {
+      removedIds.push(r.id);
+      return false;
+    }
+    return true;
+  });
+
   return {
-    merged: result,
+    merged: cleanedResult,
     addedCount,
     updatedCount,
-    hasChanges: addedCount > 0 || updatedCount > 0
+    removedIds,
+    hasChanges: addedCount > 0 || updatedCount > 0 || removedIds.length > 0
   };
 }
 
