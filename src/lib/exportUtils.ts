@@ -52,13 +52,23 @@ export const GOOGLE_SHEETS_HEADERS = [
 export const generateSheetsRows = (records: CommissionRecord[]) => {
   return records.map(rec => {
     const { clube, atleta } = cleanClubeAndAtleta(rec.clube, rec.atleta, rec.clienteNome);
+    const nfDisplay =
+      rec.numeroNF && rec.numeroNF !== '-' && rec.numeroNF !== 'Não emitida'
+        ? rec.numeroNF
+        : rec.statusNF === 'Emitida'
+          ? 'NF Emitida'
+          : rec.statusNF === 'Cancelada'
+            ? 'Cancelada'
+            : rec.statusNF === 'Não autorizada'
+              ? 'Não autorizada'
+              : 'Não emitida';
     return [
       formatDateBr(rec.dataVencimentoNF),
       formatCurrencyBr(rec.valorComissao),
       clube,
       atleta,
       rec.tipoContrato || rec.servicoDescricao || 'Intermediação',
-      rec.numeroNF || 'Não emitida',
+      nfDisplay,
       `${rec.parcelaAtual || 1}/${rec.totalParcelas || 1}`,
       rec.dataPagamento ? formatDateBr(rec.dataPagamento) : (rec.statusPagamento === 'Pago' ? 'Pago' : 'Pendente'),
       rec.pagoOuNao || (rec.statusPagamento === 'Pago' ? 'SIM (PAGO)' : 'NÃO'),
@@ -125,3 +135,93 @@ export const downloadGoogleSheetsCsv = (records: CommissionRecord[], filename: s
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 };
+
+export const APPS_SCRIPT_TWO_WAY_CODE = `function doGet(e) {
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheetName = (e && e.parameter && e.parameter.sheetName) ? e.parameter.sheetName : "";
+    var sheet = sheetName ? (ss.getSheetByName(sheetName) || ss.getSheets()[0]) : ss.getSheets()[0];
+
+    if (e && e.parameter && e.parameter.action === "read") {
+      var lastRow = sheet.getLastRow();
+      var lastCol = Math.max(sheet.getLastColumn(), 12);
+      var values = lastRow > 0 ? sheet.getRange(1, 1, lastRow, lastCol).getDisplayValues() : [];
+      return ContentService.createTextOutput(JSON.stringify({
+        status: "success",
+        action: "read",
+        sheetName: sheet.getName(),
+        rows: values
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    return ContentService.createTextOutput(JSON.stringify({
+      status: "success",
+      message: "Integração MMB Sports 2-Vias Ativa!",
+      sheetName: sheet.getName()
+    })).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({
+      status: "error",
+      message: err.toString()
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+function doPost(e) {
+  try {
+    if (!e || !e.postData || !e.postData.contents) {
+      return ContentService.createTextOutput(JSON.stringify({
+        status: "error",
+        message: "Não clique no botão 'Executar' no editor. O script funciona automaticamente via App."
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var data = JSON.parse(e.postData.contents);
+    var sheet = (data.sheetName && ss.getSheetByName(data.sheetName)) ? ss.getSheetByName(data.sheetName) : ss.getSheets()[0];
+
+    var headers = data.headers || ["DATA","VALOR MMB","Clube","Atleta","Tipo de contrato","NF","Parcelas","Pagamento","PAGO OU NÃO","Data do contrato","OBS","ID_APP"];
+    var rows = data.rows || [];
+    var numCols = headers.length;
+
+    // Ensure header row
+    if (sheet.getLastRow() === 0) {
+      sheet.getRange(1, 1, 1, numCols).setValues([headers]);
+    } else {
+      var headerCellL = sheet.getRange(1, 12).getValue();
+      if (!headerCellL) {
+        sheet.getRange(1, 12).setValue("ID_APP");
+      }
+    }
+
+    // Clear existing rows below header cleanly
+    var lastRow = sheet.getLastRow();
+    if (lastRow > 1) {
+      sheet.getRange(2, 1, lastRow - 1, Math.max(sheet.getLastColumn(), numCols)).clearContent();
+    }
+
+    // Batch write all rows in 1 fast atomic call
+    if (rows.length > 0) {
+      var normalizedRows = rows.map(function(r) {
+        var rowCopy = [];
+        for (var c = 0; c < numCols; c++) {
+          rowCopy.push(r[c] !== undefined && r[c] !== null ? r[c] : "");
+        }
+        return rowCopy;
+      });
+      sheet.getRange(2, 1, normalizedRows.length, numCols).setValues(normalizedRows);
+    }
+
+    return ContentService.createTextOutput(JSON.stringify({
+      status: "success",
+      count: rows.length,
+      sheetName: sheet.getName()
+    })).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({
+      status: "error",
+      message: err.toString()
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+}`;
+

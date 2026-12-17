@@ -6,10 +6,13 @@ const app = !getApps().length ? initializeApp(firebaseConfig) : getApps()[0];
 export const auth = getAuth(app);
 
 const provider = new GoogleAuthProvider();
-// Scopes required for Google Sheets & Google Drive
-provider.addScope('https://www.googleapis.com/auth/spreadsheets');
-provider.addScope('https://www.googleapis.com/auth/drive.file');
+// Minimal Workspace scope required for 2-way Google Sheets sync
+export const SHEETS_SCOPES = [
+  'https://www.googleapis.com/auth/spreadsheets'
+];
+SHEETS_SCOPES.forEach((scope) => provider.addScope(scope));
 
+// In-memory access token cache (never stored in localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
 let isSigningIn = false;
 
@@ -39,7 +42,7 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
     });
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
-    
+
     if (!credential?.accessToken) {
       throw new Error('Não foi possível obter o Token de Acesso do Google.');
     }
@@ -51,10 +54,12 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
     if (error?.code === 'auth/unauthorized-domain' || error?.message?.includes('unauthorized-domain')) {
       const hostname = typeof window !== 'undefined' ? window.location.hostname : 'este domínio';
       throw new Error(
-        `O domínio "${hostname}" não está cadastrado nos 'Domínios Autorizados' do seu Firebase.\n\n` +
-        `Opção 1 (Recomendada): Copie o código do Apps Script (botão azul na janela do Sheets) e cole o link Web App. Ele sincroniza sua planilha diretamente sem precisar de autorização no Firebase!\n\n` +
-        `Opção 2: Acesse o Console do Firebase -> Authentication -> Configurações -> Domínios autorizados e adicione: ${hostname}`
+        `O domínio "${hostname}" precisa estar nos Domínios Autorizados do Firebase ou use a URL do Apps Script (que funciona no iPhone, iPad e PC sem login popup).\n\n` +
+        `Para liberar o login Google direto neste endereço: Console do Firebase -> Authentication -> Configurações -> Domínios autorizados -> Adicionar: ${hostname}`
       );
+    }
+    if (error?.code === 'auth/popup-blocked') {
+      throw new Error('O navegador bloqueou a janela de login do Google. Libere os pop-ups para este site ou use a URL do Apps Script (ideal para iPhone e iPad).');
     }
     throw error;
   } finally {
@@ -64,4 +69,13 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
 
 export const getCachedAccessToken = (): string | null => {
   return cachedAccessToken;
+};
+
+export const clearCachedAccessToken = () => {
+  cachedAccessToken = null;
+};
+
+export const googleSignOut = async () => {
+  await auth.signOut();
+  cachedAccessToken = null;
 };

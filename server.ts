@@ -1426,62 +1426,106 @@ cron.schedule("0 8 1 * *", async () => {
   console.log(`[Cron Result Dia 01]: ${result.message}`);
 });
 
+// Helper: Resolve clean spreadsheet ID from URL or ID string
+function extractCleanSpreadsheetId(raw?: string): string {
+  const val = (raw || '').trim();
+  if (val.includes('/d/')) {
+    const match = val.match(/\/d\/([a-zA-Z0-9-_]+)/);
+    if (match) return match[1];
+  }
+  return val;
+}
+
+// Helper: Fetch spreadsheet metadata to discover actual sheet/tab title instead of hardcoding
+async function resolveSheetTabTitle(sheets: any, spreadsheetId: string, preferredName?: string): Promise<string> {
+  try {
+    const meta = await sheets.spreadsheets.get({
+      spreadsheetId,
+      fields: 'sheets.properties.title'
+    });
+    const titles: string[] = (meta.data?.sheets || [])
+      .map((s: any) => s?.properties?.title)
+      .filter(Boolean);
+    if (titles.length > 0) {
+      if (preferredName) {
+        const exact = titles.find((t) => t.toLowerCase() === preferredName.trim().toLowerCase());
+        if (exact) return exact;
+      }
+      return titles[0];
+    }
+  } catch (e) {
+    console.warn('[Sheets Metadata Warning]:', (e as any)?.message || e);
+  }
+  return preferredName || 'Página1';
+}
+
+// Helper: Build 12-column MMB Sports row from a CommissionRecord
+function buildSheetRowFromRecord(rec: any) {
+  const formatDateBr = (d?: string) => {
+    if (!d) return '';
+    if (d.includes('/')) return d;
+    const parts = d.split('-');
+    if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
+    return d;
+  };
+  const cleaned = cleanClubeAndAtletaInServer(rec.clube, rec.atleta, rec.clienteNome);
+  const nfDisplay =
+    rec.numeroNF && rec.numeroNF !== '-' && rec.numeroNF !== 'Não emitida'
+      ? rec.numeroNF
+      : rec.statusNF === 'Emitida'
+        ? 'NF Emitida'
+        : rec.statusNF === 'Cancelada'
+          ? 'Cancelada'
+          : rec.statusNF === 'Não autorizada'
+            ? 'Não autorizada'
+            : 'Não emitida';
+
+  return [
+    formatDateBr(rec.dataVencimentoNF),
+    Number(rec.valorComissao) || 0,
+    cleaned.clube,
+    cleaned.atleta,
+    rec.tipoContrato || rec.servicoDescricao || 'Intermediação',
+    nfDisplay,
+    `${rec.parcelaAtual || 1}/${rec.totalParcelas || 1}`,
+    rec.dataPagamento ? formatDateBr(rec.dataPagamento) : (rec.statusPagamento === 'Pago' ? 'Pago' : 'Pendente'),
+    rec.pagoOuNao || (rec.statusPagamento === 'Pago' ? 'SIM (PAGO)' : 'NÃO'),
+    formatDateBr(rec.dataContrato || rec.criadoEm?.split('T')[0]),
+    (rec.observacoes || '').replace(/[\r\n\t]/g, ' '),
+    rec.id || ''
+  ];
+}
+
+const MMB_SHEETS_HEADERS = [
+  "DATA",
+  "VALOR MMB",
+  "Clube",
+  "Atleta",
+  "Tipo de contrato",
+  "NF",
+  "Parcelas",
+  "Pagamento",
+  "PAGO OU NÃO",
+  "Data do contrato",
+  "OBS",
+  "ID_APP"
+];
+
 // Endpoint: Sync all records to Google Sheets (preserves header if present, updates item rows)
 app.post("/api/sheets/sync", async (req, res) => {
   try {
     const { spreadsheetId, records, accessToken, sheetName = "Página1", webAppUrl } = req.body;
-
-    // Clean spreadsheetId if a full Google Sheets URL was provided
-    let cleanId = (spreadsheetId || '').trim();
-    if (cleanId.includes('/d/')) {
-      const match = cleanId.match(/\/d\/([a-zA-Z0-9-_]+)/);
-      if (match) cleanId = match[1];
-    }
-
-    const formatDateBr = (d?: string) => {
-      if (!d) return '';
-      if (d.includes('/')) return d;
-      const parts = d.split('-');
-      if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
-      return d;
-    };
-
-    const headers = [
-      "DATA",
-      "VALOR MMB",
-      "Clube",
-      "Atleta",
-      "Tipo de contrato",
-      "NF",
-      "Parcelas",
-      "Pagamento",
-      "PAGO OU NÃO",
-      "Data do contrato",
-      "OBS"
-    ];
-
-    const itemRows = (records || []).map((rec: any) => {
-      const cleaned = cleanClubeAndAtletaInServer(rec.clube, rec.atleta, rec.clienteNome);
-      return [
-        formatDateBr(rec.dataVencimentoNF),
-        rec.valorComissao || 0,
-        cleaned.clube,
-        cleaned.atleta,
-        rec.tipoContrato || rec.servicoDescricao || 'Intermediação',
-        rec.numeroNF || 'Não emitida',
-        `${rec.parcelaAtual || 1}/${rec.totalParcelas || 1}`,
-        rec.dataPagamento ? formatDateBr(rec.dataPagamento) : (rec.statusPagamento === 'Pago' ? 'Pago' : 'Pendente'),
-        rec.pagoOuNao || (rec.statusPagamento === 'Pago' ? 'SIM (PAGO)' : 'NÃO'),
-        formatDateBr(rec.dataContrato || rec.criadoEm?.split('T')[0]),
-        rec.observacoes || ''
-      ];
-    });
+    const cleanId = extractCleanSpreadsheetId(spreadsheetId);
+    const headers = MMB_SHEETS_HEADERS;
+    const itemRows = (records || []).map((rec: any) => buildSheetRowFromRecord(rec));
 
     // 1. Try Google Apps Script WebApp direct execution if configured
-    if (webAppUrl && webAppUrl.startsWith("http")) {
+    let webAppError: string | null = null;
+    if (webAppUrl && webAppUrl.trim().startsWith("http")) {
+      const cleanWebAppUrl = webAppUrl.trim();
       try {
-        console.log(`[Google Sheets] Sincronizando via Google Apps Script WebApp: ${webAppUrl}`);
-        let appRes = await fetch(webAppUrl, {
+        console.log(`[Google Sheets] Sincronizando via Google Apps Script WebApp: ${cleanWebAppUrl}`);
+        const appRes = await fetch(cleanWebAppUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           redirect: "follow",
@@ -1490,33 +1534,36 @@ app.post("/api/sheets/sync", async (req, res) => {
             spreadsheetId: cleanId,
             sheetName,
             headers,
-            records,
             rows: itemRows
           })
         });
 
-        // If POST failed or redirect issue occurred, attempt GET fallback with query payload
-        if (!appRes.ok) {
-          const payload = encodeURIComponent(JSON.stringify({
-            action: "sync",
-            spreadsheetId: cleanId,
-            sheetName,
-            headers,
-            rows: itemRows
-          }));
-          const getUrl = `${webAppUrl}${webAppUrl.includes('?') ? '&' : '?'}data=${payload}`;
-          appRes = await fetch(getUrl, { method: "GET" });
+        const rawText = await appRes.text();
+        let parsed: any = null;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          // If Google Apps Script returned an HTML login page, permission wasn't set to "Anyone"
+          if (rawText.includes("<html") || rawText.includes("accounts.google.com")) {
+            webAppError = "O link do Apps Script pediu login do Google. No editor do Apps Script, reimplante em 'Gerenciar implantações' com 'Quem pode acessar: Qualquer pessoa'.";
+          } else {
+            webAppError = `Resposta inesperada do Apps Script (HTTP ${appRes.status}).`;
+          }
         }
 
-        if (appRes.ok) {
+        if (appRes.ok && parsed && parsed.status === "success") {
           return res.json({
             success: true,
-            message: `Sincronizado com sucesso na planilha via Google Apps Script! (${itemRows.length} registros)`,
+            via: "webapp",
+            message: `Sincronizado com sucesso na planilha via Apps Script! (${itemRows.length} registros)`,
             updatedRows: itemRows.length,
             spreadsheetId: cleanId
           });
+        } else if (parsed && parsed.status === "error") {
+          webAppError = parsed.message || "Erro retornado pelo Google Apps Script.";
         }
-      } catch (scriptErr) {
+      } catch (scriptErr: any) {
+        webAppError = scriptErr?.message || "Falha de conexão com o link do Apps Script.";
         console.warn("[Google Sheets Apps Script Warning]:", scriptErr);
       }
     }
@@ -1526,63 +1573,64 @@ app.post("/api/sheets/sync", async (req, res) => {
       try {
         const sheets = getSheetsClient(accessToken);
         if (sheets) {
-          const cleanTab = (sheetName || "Página1").trim().replace(/'/g, "''");
-          const sheetPrefix = cleanTab ? `'${cleanTab}'!` : "";
+          const tabTitle = await resolveSheetTabTitle(sheets, cleanId, sheetName);
+          const escapedTab = tabTitle.replace(/'/g, "''");
+          const sheetPrefix = `'${escapedTab}'!`;
 
+          // Ensure header row exists in A1:L1
           let hasHeader = false;
           try {
-            const headRange = sheetPrefix ? `${sheetPrefix}A1:K1` : "A1:K1";
             const getHead = await sheets.spreadsheets.values.get({
               spreadsheetId: cleanId,
-              range: headRange
+              range: `${sheetPrefix}A1:L1`
             });
             if (getHead.data.values && getHead.data.values.length > 0 && getHead.data.values[0].length > 0) {
               hasHeader = true;
-            }
-          } catch (e) {
-            try {
-              const getHead = await sheets.spreadsheets.values.get({
-                spreadsheetId: cleanId,
-                range: "A1:K1"
-              });
-              if (getHead.data.values && getHead.data.values.length > 0 && getHead.data.values[0].length > 0) {
-                hasHeader = true;
+              // Ensure column L header has ID_APP if row 1 only had A:K
+              if (!getHead.data.values[0][11]) {
+                await sheets.spreadsheets.values.update({
+                  spreadsheetId: cleanId,
+                  range: `${sheetPrefix}L1`,
+                  valueInputOption: "USER_ENTERED",
+                  requestBody: { values: [["ID_APP"]] }
+                });
               }
-            } catch (e2) {
-              hasHeader = false;
             }
+          } catch {
+            hasHeader = false;
           }
-
-          let valuesToWrite;
-          let writeRange;
 
           if (hasHeader) {
             try {
-              const clearRange = sheetPrefix ? `${sheetPrefix}A2:K1000` : "A2:K1000";
               await sheets.spreadsheets.values.clear({
                 spreadsheetId: cleanId,
-                range: clearRange
+                range: `${sheetPrefix}A2:L5000`
               });
-            } catch (e) {
+            } catch {
               // ignore clear error
             }
-            valuesToWrite = itemRows;
-            writeRange = sheetPrefix ? `${sheetPrefix}A2` : "A2";
+            if (itemRows.length > 0) {
+              await sheets.spreadsheets.values.update({
+                spreadsheetId: cleanId,
+                range: `${sheetPrefix}A2`,
+                valueInputOption: "USER_ENTERED",
+                requestBody: { values: itemRows }
+              });
+            }
           } else {
-            valuesToWrite = [headers, ...itemRows];
-            writeRange = sheetPrefix ? `${sheetPrefix}A1` : "A1";
+            await sheets.spreadsheets.values.update({
+              spreadsheetId: cleanId,
+              range: `${sheetPrefix}A1`,
+              valueInputOption: "USER_ENTERED",
+              requestBody: { values: [headers, ...itemRows] }
+            });
           }
-
-          await sheets.spreadsheets.values.update({
-            spreadsheetId: cleanId,
-            range: writeRange,
-            valueInputOption: "USER_ENTERED",
-            requestBody: { values: valuesToWrite }
-          });
 
           return res.json({
             success: true,
-            message: `Sincronizado com sucesso na planilha via Google Sheets API! (${itemRows.length} registros)`,
+            via: "oauth",
+            tabTitle,
+            message: `Sincronizado com sucesso na planilha (${tabTitle})! (${itemRows.length} registros)`,
             updatedRows: itemRows.length,
             spreadsheetId: cleanId
           });
@@ -1594,21 +1642,29 @@ app.post("/api/sheets/sync", async (req, res) => {
           return res.status(401).json({
             success: false,
             authRequired: true,
-            error: "Sua autorização da conta Google expirou. Clique no botão 'Sheets' e autorize a conta com 1 clique."
+            error: "Sua autorização da conta Google expirou. Clique em 'Sheets' -> 'Conectar com Google' para renovar."
           });
         }
         return res.status(500).json({
           success: false,
-          error: `Erro ao gravar no Google Sheets: ${sheetsApiErr?.message || 'Verifique se a planilha está compartilhada ou o ID está correto.'}`
+          error: `Erro ao gravar no Google Sheets: ${sheetsApiErr?.message || 'Verifique se você tem permissão de edição na planilha.'}`
         });
       }
+    }
+
+    if (webAppError) {
+      return res.status(400).json({
+        success: false,
+        authRequired: !accessToken,
+        error: webAppError
+      });
     }
 
     // 3. Fallback when neither accessToken nor webAppUrl was provided or valid
     return res.status(401).json({
       success: false,
       authRequired: true,
-      message: `Registro salvo no aplicativo (${itemRows.length} registros). Para enviar para sua planilha no Google Sheets, clique no botão 'Sheets' e autorize sua conta Google.`,
+      message: `Salvo na nuvem do app (${itemRows.length} registros). Para gravar na planilha do Google Sheets, conecte sua conta Google ou configure a URL do Apps Script no botão 'Sheets'.`,
       updatedRows: itemRows.length
     });
 
@@ -1624,8 +1680,9 @@ app.post("/api/sheets/sync", async (req, res) => {
 // Endpoint: Append single or list of records to Google Sheets (only creates item rows)
 app.post("/api/sheets/append", async (req, res) => {
   try {
-    const { spreadsheetId, record, records, accessToken } = req.body;
-    if (!spreadsheetId) {
+    const { spreadsheetId, record, records, accessToken, sheetName = "Página1" } = req.body;
+    const cleanId = extractCleanSpreadsheetId(spreadsheetId);
+    if (!cleanId) {
       return res.status(400).json({ error: "spreadsheetId não informado." });
     }
 
@@ -1639,61 +1696,28 @@ app.post("/api/sheets/append", async (req, res) => {
       return res.status(400).json({ error: "Nenhum registro para adicionar." });
     }
 
-    // Check if sheet has headers first
+    const tabTitle = await resolveSheetTabTitle(sheets, cleanId, sheetName);
+    const sheetPrefix = `'${tabTitle.replace(/'/g, "''")}'!`;
+
     let hasHeader = false;
     try {
       const getHead = await sheets.spreadsheets.values.get({
-        spreadsheetId,
-        range: "A1:K1"
+        spreadsheetId: cleanId,
+        range: `${sheetPrefix}A1:L1`
       });
       if (getHead.data.values && getHead.data.values.length > 0 && getHead.data.values[0].length > 0) {
         hasHeader = true;
       }
-    } catch (e) {
+    } catch {
       hasHeader = false;
     }
 
-    const headers = [
-      "DATA",
-      "VALOR MMB",
-      "Clube",
-      "Atleta",
-      "Tipo de contrato",
-      "NF",
-      "Parcelas",
-      "Pagamento",
-      "PAGO OU NÃO",
-      "Data do contrato",
-      "OBS"
-    ];
-
-    const formatDateBr = (d?: string) => {
-      if (!d) return '';
-      if (d.includes('/')) return d;
-      const parts = d.split('-');
-      if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
-      return d;
-    };
-
-    const rows = itemsToAppend.map((rec: any) => [
-      formatDateBr(rec.dataVencimentoNF),
-      rec.valorComissao || 0,
-      rec.clube || rec.clienteNome || '-',
-      rec.atleta || '-',
-      rec.tipoContrato || rec.servicoDescricao || 'Intermediação',
-      rec.numeroNF || 'Não emitida',
-      `${rec.parcelaAtual || 1}/${rec.totalParcelas || 1}`,
-      rec.dataPagamento ? formatDateBr(rec.dataPagamento) : 'Pendente',
-      rec.pagoOuNao || (rec.statusPagamento === 'Pago' ? 'SIM (PAGO)' : 'NÃO'),
-      formatDateBr(rec.dataContrato || rec.criadoEm?.split('T')[0]),
-      rec.observacoes || ''
-    ]);
-
-    const finalValues = !hasHeader ? [headers, ...rows] : rows;
+    const rows = itemsToAppend.map((rec: any) => buildSheetRowFromRecord(rec));
+    const finalValues = !hasHeader ? [MMB_SHEETS_HEADERS, ...rows] : rows;
 
     await sheets.spreadsheets.values.append({
-      spreadsheetId,
-      range: `A:K`,
+      spreadsheetId: cleanId,
+      range: `${sheetPrefix}A:L`,
       valueInputOption: "USER_ENTERED",
       requestBody: { values: finalValues }
     });
@@ -1713,197 +1737,121 @@ app.post("/api/sheets/append", async (req, res) => {
   }
 });
 
-// Endpoint: Read rows from Google Sheet
+// Endpoint: Read rows from Google Sheet (supports OAuth API v4, Apps Script WebApp, and Public GViz)
 app.post("/api/sheets/read", async (req, res) => {
   try {
-    const { spreadsheetId, accessToken } = req.body;
-    if (!spreadsheetId) {
-      return res.status(400).json({ error: "spreadsheetId não informado." });
+    const { spreadsheetId, accessToken, webAppUrl, sheetName = "Página1" } = req.body;
+    const cleanId = extractCleanSpreadsheetId(spreadsheetId);
+    if (!cleanId && !webAppUrl) {
+      return res.status(400).json({ success: false, error: "spreadsheetId não informado." });
     }
 
-    const parsePtBrNumber = (val: any): number => {
-      if (typeof val === "number") return isNaN(val) ? 0 : val;
-      if (!val) return 0;
-      const str = String(val).replace(/[R$\s%]/g, "").trim();
-      if (!str) return 0;
-      if (str.includes(",") && str.includes(".")) {
-        return parseFloat(str.replace(/\./g, "").replace(",", ".")) || 0;
-      }
-      if (str.includes(",")) {
-        return parseFloat(str.replace(",", ".")) || 0;
-      }
-      return parseFloat(str) || 0;
-    };
+    let rawMatrix: any[][] = [];
+    let source = '';
 
-    const parsePtBrDate = (dateStr: any): string => {
-      if (!dateStr || typeof dateStr !== "string") return new Date().toISOString().split("T")[0];
-      const str = dateStr.trim();
-      const parts = str.split("/");
-      if (parts.length === 3) {
-        let [day, month, year] = parts;
-        if (year.length === 2) year = "20" + year;
-        if (day.length === 1) day = "0" + day;
-        if (month.length === 1) month = "0" + month;
-        if (year.length === 4) return `${year}-${month}-${day}`;
-      }
-      if (str.match(/^\d{4}-\d{2}-\d{2}$/)) return str;
-      return new Date().toISOString().split("T")[0];
-    };
-
-    let records: any[] = [];
-
-    // Try fetching via public gviz endpoint first
-    try {
-      const gvizUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/gviz/tq?tqx=out:json`;
-      const gvizRes = await fetch(gvizUrl);
-      if (gvizRes.ok) {
-        const text = await gvizRes.text();
-        if (text.includes("google.visualization.Query.setResponse")) {
-          const jsonStr = text
-            .replace("/*O_o*/", "")
-            .replace("google.visualization.Query.setResponse(", "")
-            .slice(0, -2);
-          const json = JSON.parse(jsonStr);
-
-          const cols = json.table?.cols || [];
-          const rawRows = json.table?.rows || [];
-
-          // Detect schema: check if col 1 or 2 is VALOR MMB / Clube
-          const colLabels = cols.map((c: any) => (c?.label || "").toUpperCase());
-          const isMbsSchema = colLabels.some((l: string) => l.includes("VALOR MMB") || l.includes("CLUBE") || l.includes("ATLETA"));
-
-          if (isMbsSchema) {
-            records = rawRows.map((r: any, idx: number) => {
-              const getVal = (colIndex: number) => {
-                if (!r.c || !r.c[colIndex]) return "";
-                return r.c[colIndex].f !== undefined && r.c[colIndex].f !== null ? r.c[colIndex].f : (r.c[colIndex].v ?? "");
-              };
-
-              const dataVenc = parsePtBrDate(getVal(0));
-              const valor = parsePtBrNumber(getVal(1));
-              const clube = String(getVal(2) || "").trim();
-              const atleta = String(getVal(3) || "").trim();
-              const tipoContrato = String(getVal(4) || "").trim();
-              const nfInfo = String(getVal(5) || "").trim();
-              const parcelas = String(getVal(6) || "").trim();
-              const pagamentoInfo = String(getVal(7) || "").trim();
-              const dataContrato = parsePtBrDate(getVal(9));
-              const obs = String(getVal(10) || "").trim();
-
-              const nfInfoLower = nfInfo.toLowerCase();
-              const obsLower = obs.toLowerCase();
-              const isPaid = nfInfoLower.includes("pg") || obsLower.includes("pg") || pagamentoInfo.toLowerCase().includes("pg") || nfInfoLower.includes("pago");
-              const isNfIssued = nfInfoLower.includes("nf") || nfInfoLower.includes("emitida") || nfInfoLower.includes("enviada");
-              const isCancelled = nfInfoLower.includes("cancelada");
-
-              const clienteDisplay = clube ? (atleta ? `${clube} (${atleta})` : clube) : (atleta || "Márcio Bittencourt Sports");
-
-              return {
-                id: `sheet-mbs-${idx + 1}`,
-                numeroContrato: `CT-MBS-${String(idx + 1).padStart(3, '0')}`,
-                clienteNome: clienteDisplay,
-                clienteCnpjCpf: pagamentoInfo ? pagamentoInfo.split('\n')[0].substring(0, 45) : "",
-                servicoDescricao: tipoContrato ? `${tipoContrato}${atleta ? ` - Atleta: ${atleta}` : ''}` : (atleta ? `Intermediação / ${atleta}` : "Intermediação Esportiva"),
-                valorBaseContrato: valor,
-                percentualComissao: 100,
-                valorComissao: valor,
-                dataVencimentoNF: dataVenc,
-                statusNF: isCancelled ? "Cancelada" : (isNfIssued ? "Emitida" : "Pendente"),
-                numeroNF: nfInfo ? nfInfo.split("\n")[0].substring(0, 30) : "-",
-                dataEmissaoNF: dataContrato !== new Date().toISOString().split("T")[0] ? dataContrato : dataVenc,
-                statusPagamento: isPaid ? "Pago" : "Aguardando",
-                dataPagamento: isPaid ? dataVenc : "",
-                observacoes: [parcelas ? `Parcela: ${parcelas}` : '', obs ? `Obs: ${obs}` : ''].filter(Boolean).join(" | ") || "Sincronizado do Google Sheets",
-                criadoEm: new Date().toISOString().split("T")[0]
-              };
-            }).filter((rec: any) => rec.valorComissao > 0 || rec.clienteNome);
-          } else {
-            // Standard App schema via gviz
-            records = rawRows.map((r: any, idx: number) => {
-              const getVal = (colIndex: number) => {
-                if (!r.c || !r.c[colIndex]) return "";
-                return r.c[colIndex].f !== undefined && r.c[colIndex].f !== null ? r.c[colIndex].f : (r.c[colIndex].v ?? "");
-              };
-
-              const valorBase = parsePtBrNumber(getVal(5));
-              const pctCom = parsePtBrNumber(getVal(6));
-              const valorCom = parsePtBrNumber(getVal(7)) || (valorBase * (pctCom / 100)) || valorBase;
-
-              return {
-                id: `sheet-std-${idx + 1}`,
-                numeroContrato: String(getVal(1) || `CT-${idx + 1}`),
-                clienteNome: String(getVal(2) || "Cliente Importado"),
-                clienteCnpjCpf: String(getVal(3) || ""),
-                servicoDescricao: String(getVal(4) || "Intermediação"),
-                valorBaseContrato: valorBase,
-                percentualComissao: pctCom || 10,
-                valorComissao: valorCom,
-                dataVencimentoNF: parsePtBrDate(getVal(8)),
-                statusNF: getVal(9) === "Emitida" ? "Emitida" : getVal(9) === "Cancelada" ? "Cancelada" : "Pendente",
-                numeroNF: String(getVal(10) || "-"),
-                dataEmissaoNF: String(getVal(11) || ""),
-                statusPagamento: getVal(12) === "Pago" ? "Pago" : getVal(12) === "Atrasado" ? "Atrasado" : "Aguardando",
-                dataPagamento: String(getVal(13) || ""),
-                observacoes: String(getVal(14) || "Sincronizado do Google Sheets"),
-                criadoEm: new Date().toISOString().split("T")[0]
-              };
-            }).filter((rec: any) => rec.clienteNome && rec.clienteNome !== "Cliente / Razão Social");
+    // 1. Priority 1: Official Google Sheets API v4 (when user has active OAuth token)
+    if (accessToken && cleanId) {
+      try {
+        const sheets = getSheetsClient(accessToken);
+        if (sheets) {
+          const tabTitle = await resolveSheetTabTitle(sheets, cleanId, sheetName);
+          const escapedTab = tabTitle.replace(/'/g, "''");
+          const response = await sheets.spreadsheets.values.get({
+            spreadsheetId: cleanId,
+            range: `'${escapedTab}'!A1:L2000`,
+            valueRenderOption: 'FORMATTED_VALUE'
+          });
+          if (Array.isArray(response.data.values) && response.data.values.length > 0) {
+            rawMatrix = response.data.values;
+            source = 'oauth';
           }
         }
-      }
-    } catch (gvizError) {
-      console.warn("GViz fetch skipped or failed, falling back to Sheets API:", gvizError);
-    }
-
-    // Fallback: If gviz didn't return records and accessToken exists, use official Google Sheets API v4
-    if (records.length === 0 && accessToken) {
-      const sheets = getSheetsClient(accessToken);
-      if (sheets) {
-        const response = await sheets.spreadsheets.values.get({
-          spreadsheetId,
-          range: `A1:O500`
-        });
-
-        const rows = response.data.values || [];
-        if (rows.length >= 2) {
-          records = rows.slice(1).map((row, index) => {
-            const valorBase = parsePtBrNumber(row[5]);
-            const pctCom = parsePtBrNumber(row[6]);
-            const valorCom = parsePtBrNumber(row[7]) || valorBase;
-
-            return {
-              id: `sheet-api-${Date.now()}-${index}`,
-              numeroContrato: row[1] || `CT-G-${index + 1}`,
-              clienteNome: row[2] || "Cliente Importado",
-              clienteCnpjCpf: row[3] || "",
-              servicoDescricao: row[4] || "",
-              valorBaseContrato: valorBase,
-              percentualComissao: pctCom,
-              valorComissao: valorCom,
-              dataVencimentoNF: parsePtBrDate(row[8]),
-              statusNF: row[9] === "Emitida" ? "Emitida" : row[9] === "Cancelada" ? "Cancelada" : "Pendente",
-              numeroNF: row[10] || "",
-              dataEmissaoNF: row[11] || "",
-              statusPagamento: row[12] === "Pago" ? "Pago" : row[12] === "Atrasado" ? "Atrasado" : "Aguardando",
-              dataPagamento: row[13] || "",
-              observacoes: row[14] || "Sincronizado do Google Sheets",
-              criadoEm: new Date().toISOString().split("T")[0]
-            };
-          });
+      } catch (oauthErr: any) {
+        const msg = String(oauthErr?.message || '');
+        if (msg.includes('401') || msg.includes('invalid_grant') || msg.includes('Unauthenticated')) {
+          console.warn('[Sheets Read OAuth] Token expirado, tentando WebApp/GViz...');
+        } else {
+          console.warn('[Sheets Read OAuth Warning]:', msg);
         }
       }
+    }
+
+    // 2. Priority 2: Google Apps Script WebApp (?action=read) - works 24/7 across iPhone/iPad/PC!
+    if (rawMatrix.length === 0 && webAppUrl && webAppUrl.trim().startsWith("http")) {
+      try {
+        const cleanWebAppUrl = webAppUrl.trim();
+        const readUrl = `${cleanWebAppUrl}${cleanWebAppUrl.includes('?') ? '&' : '?'}action=read&sheetName=${encodeURIComponent(sheetName)}`;
+        const appRes = await fetch(readUrl, { method: "GET", redirect: "follow" });
+        const rawText = await appRes.text();
+        const parsed = JSON.parse(rawText);
+        if (appRes.ok && parsed && parsed.status === "success" && Array.isArray(parsed.rows)) {
+          rawMatrix = parsed.rows;
+          source = 'webapp';
+        }
+      } catch (webAppReadErr) {
+        console.warn("[Sheets Read WebApp Warning]:", webAppReadErr);
+      }
+    }
+
+    // 3. Priority 3: Public GViz endpoint (only works if spreadsheet is shared as "Anyone with the link")
+    if (rawMatrix.length === 0 && cleanId) {
+      try {
+        const gvizUrl = `https://docs.google.com/spreadsheets/d/${cleanId}/gviz/tq?tqx=out:json`;
+        const gvizRes = await fetch(gvizUrl, { redirect: 'follow' });
+        if (gvizRes.ok) {
+          const text = await gvizRes.text();
+          if (text.includes("google.visualization.Query.setResponse")) {
+            const jsonStr = text
+              .replace("/*O_o*/", "")
+              .replace("google.visualization.Query.setResponse(", "")
+              .slice(0, -2);
+            const json = JSON.parse(jsonStr);
+            const cols = json.table?.cols || [];
+            const gvizRows = json.table?.rows || [];
+            const headerRow = cols.map((c: any) => c?.label || '');
+            const bodyRows = gvizRows.map((r: any) => {
+              const rowArr: any[] = [];
+              for (let col = 0; col < Math.max(12, cols.length); col++) {
+                if (!r.c || !r.c[col]) {
+                  rowArr.push('');
+                } else {
+                  rowArr.push(r.c[col].f !== undefined && r.c[col].f !== null ? r.c[col].f : (r.c[col].v ?? ''));
+                }
+              }
+              return rowArr;
+            });
+            rawMatrix = [headerRow, ...bodyRows];
+            source = 'gviz';
+          }
+        }
+      } catch (gvizError) {
+        console.warn("GViz read skipped or failed:", gvizError);
+      }
+    }
+
+    if (rawMatrix.length === 0) {
+      return res.json({
+        success: false,
+        authRequired: !accessToken && !webAppUrl,
+        rows: [],
+        records: [],
+        count: 0,
+        message: "Não foi possível ler a planilha automaticamente. Conecte sua conta Google ou configure a URL do Apps Script no botão 'Sheets'."
+      });
     }
 
     return res.json({
       success: true,
-      records,
-      count: records.length,
-      message: `${records.length} comissões importadas da planilha do Google Sheets.`
+      source,
+      rows: rawMatrix,
+      count: Math.max(0, rawMatrix.length - 1),
+      message: `Planilha lida com sucesso via ${source === 'oauth' ? 'Google API' : source === 'webapp' ? 'Apps Script' : 'Planilha Pública'}.`
     });
 
   } catch (error: any) {
     console.error("Erro ao ler Google Sheets:", error);
     return res.status(500).json({
+      success: false,
       error: "Erro ao ler a planilha do Google Sheets.",
       details: error.message || String(error)
     });

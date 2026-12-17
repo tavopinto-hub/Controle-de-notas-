@@ -1,8 +1,27 @@
-import React, { useState } from 'react';
-import { FileSpreadsheet, X, RefreshCw, ExternalLink, Download, Upload, CheckCircle2, AlertCircle, Sparkles, Layers, LogIn, ShieldCheck, Copy, FileDown } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import {
+  FileSpreadsheet,
+  X,
+  ExternalLink,
+  Download,
+  Upload,
+  CheckCircle2,
+  AlertCircle,
+  Sparkles,
+  Layers,
+  ShieldCheck,
+  Copy,
+  FileDown,
+  AlertTriangle
+} from 'lucide-react';
 import { CommissionRecord, GoogleSheetSettings } from '../types';
 import { googleSignIn } from '../lib/googleAuth';
-import { copyDataToClipboardForSheets, copyRowsOnlyToClipboardForSheets, downloadGoogleSheetsCsv } from '../lib/exportUtils';
+import {
+  copyDataToClipboardForSheets,
+  copyRowsOnlyToClipboardForSheets,
+  downloadGoogleSheetsCsv,
+  APPS_SCRIPT_TWO_WAY_CODE
+} from '../lib/exportUtils';
 
 interface GoogleSheetsModalProps {
   isOpen: boolean;
@@ -10,8 +29,8 @@ interface GoogleSheetsModalProps {
   records: CommissionRecord[];
   sheetSettings: GoogleSheetSettings;
   onSaveSettings: (settings: GoogleSheetSettings) => void;
-  onSyncToSheets: (recordsToSync?: CommissionRecord[], isUserInitiated?: boolean) => Promise<void>;
-  onImportFromSheets: () => Promise<void>;
+  onSyncToSheets: (recordsToSync?: CommissionRecord[], isUserInitiated?: boolean, settingsOverride?: GoogleSheetSettings) => Promise<boolean>;
+  onImportFromSheets: (options?: { silent?: boolean; settingsOverride?: GoogleSheetSettings }) => Promise<void>;
   isSyncing: boolean;
 }
 
@@ -26,14 +45,23 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
   isSyncing,
 }) => {
   const [sheetUrl, setSheetUrl] = useState(sheetSettings.spreadsheetUrl);
+  const [sheetName, setSheetName] = useState(sheetSettings.sheetName || 'Página1');
   const [webAppUrl, setWebAppUrl] = useState(sheetSettings.webAppUrl || '');
   const [autoSync, setAutoSync] = useState(sheetSettings.autoSyncOnUpload);
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [isAuthorizing, setIsAuthorizing] = useState(false);
+  const [showOverwriteConfirm, setShowOverwriteConfirm] = useState(false);
+
+  // Keep form fields synced with live Firestore settings across iPhone, iPad, and PC
+  useEffect(() => {
+    setSheetUrl(sheetSettings.spreadsheetUrl);
+    setSheetName(sheetSettings.sheetName || 'Página1');
+    setWebAppUrl(sheetSettings.webAppUrl || '');
+    setAutoSync(sheetSettings.autoSyncOnUpload);
+  }, [sheetSettings.spreadsheetUrl, sheetSettings.sheetName, sheetSettings.webAppUrl, sheetSettings.autoSyncOnUpload]);
 
   if (!isOpen) return null;
 
-  // Extract spreadsheet ID from URL
   const extractSpreadsheetId = (url: string) => {
     const match = url.match(/\/d\/([a-zA-Z0-9-_]+)/);
     return match ? match[1] : sheetSettings.spreadsheetId;
@@ -41,33 +69,37 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
 
   const currentSpreadsheetId = extractSpreadsheetId(sheetUrl);
 
+  const buildUpdatedSettings = (extra?: Partial<GoogleSheetSettings>): GoogleSheetSettings => ({
+    ...sheetSettings,
+    spreadsheetUrl: sheetUrl.trim(),
+    spreadsheetId: extractSpreadsheetId(sheetUrl),
+    sheetName: sheetName.trim() || 'Página1',
+    webAppUrl: webAppUrl.trim(),
+    autoSyncOnUpload: autoSync,
+    isConnected: true,
+    ...extra
+  });
+
   const handleGoogleConnect = async () => {
     setIsAuthorizing(true);
     setStatusMsg(null);
     try {
       const { user, accessToken } = await googleSignIn();
-      const newId = extractSpreadsheetId(sheetUrl);
-      const newSettings: GoogleSheetSettings = {
-        ...sheetSettings,
-        spreadsheetUrl: sheetUrl,
-        spreadsheetId: newId,
-        webAppUrl: webAppUrl.trim(),
-        autoSyncOnUpload: autoSync,
-        isConnected: true,
+      const newSettings = buildUpdatedSettings({
         accessToken,
         lastSyncedAt: new Date().toISOString()
-      };
+      });
       onSaveSettings(newSettings);
-      
+
       setStatusMsg({
         type: 'success',
-        text: `Autorizado com sucesso no Google! (${user.email || 'Conta vinculada'}). Sincronizando dados agora...`
+        text: `Conta Google autorizada (${user.email || 'conectada'})! Sincronizando 2 vias agora...`
       });
 
-      // Directly sync records now
-      await onSyncToSheets(undefined, true);
+      await onImportFromSheets({ silent: true, settingsOverride: newSettings });
+      await onSyncToSheets(undefined, true, newSettings);
     } catch (err: any) {
-      console.error("Erro ao conectar Google:", err);
+      console.error('Erro ao conectar Google:', err);
       setStatusMsg({
         type: 'error',
         text: err?.message || 'Falha ao autorizar conta Google.'
@@ -77,30 +109,32 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
     }
   };
 
-  const handleSave = () => {
-    const newId = extractSpreadsheetId(sheetUrl);
-    onSaveSettings({
-      ...sheetSettings,
-      spreadsheetUrl: sheetUrl,
-      spreadsheetId: newId,
-      webAppUrl: webAppUrl.trim(),
-      autoSyncOnUpload: autoSync,
-      isConnected: true,
-    });
+  const handleSave = async () => {
+    const updated = buildUpdatedSettings();
+    onSaveSettings(updated);
     setStatusMsg({
       type: 'success',
-      text: 'Configurações do Google Sheets salvas com sucesso! As inclusões serão enviadas instantaneamente.',
+      text: 'Configurações salvas na nuvem para todos os dispositivos (iPhone, iPad e PC)!',
     });
+
+    if (updated.webAppUrl || updated.accessToken) {
+      await onImportFromSheets({ silent: true, settingsOverride: updated });
+    }
   };
 
-  const handleSyncNow = async () => {
+  const executeConfirmedSync = async () => {
+    setShowOverwriteConfirm(false);
     try {
       setStatusMsg(null);
-      await onSyncToSheets(undefined, true);
-      setStatusMsg({
-        type: 'success',
-        text: `Sincronização concluída com sucesso no Google Sheets! ${records.length} linha(s) enviada(s).`,
-      });
+      const updated = buildUpdatedSettings();
+      onSaveSettings(updated);
+      const ok = await onSyncToSheets(undefined, true, updated);
+      if (ok) {
+        setStatusMsg({
+          type: 'success',
+          text: `Sincronização concluída no Google Sheets! ${records.length} linha(s) gravada(s).`,
+        });
+      }
     } catch (err: any) {
       setStatusMsg({
         type: 'error',
@@ -112,10 +146,12 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
   const handleImportNow = async () => {
     try {
       setStatusMsg(null);
-      await onImportFromSheets();
+      const updated = buildUpdatedSettings();
+      onSaveSettings(updated);
+      await onImportFromSheets({ silent: false, settingsOverride: updated });
       setStatusMsg({
         type: 'success',
-        text: 'Dados importados com sucesso da planilha do Google Sheets!',
+        text: 'Leitura do Google Sheets concluída! Novas linhas ou alterações da planilha já estão no app e sincronizadas na nuvem.',
       });
     } catch (err: any) {
       setStatusMsg({
@@ -130,12 +166,12 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
     if (success) {
       setStatusMsg({
         type: 'success',
-        text: `✅ ${records.length} REGISTROS COPIADOS!\n\n📌 COMO EVITAR DUPLICATAS NO GOOGLE SHEETS:\n1. Abra sua planilha do Google Sheets.\n2. Clique na célula A1 (canto superior esquerdo).\n3. Pressione Ctrl + V (ou Cmd + V).\n\nComo o cabeçalho está incluído, a planilha inteira é substituída com os dados mais atualizados, GARANTINDO QUE NADA FIQUE DUPLICADO!`
+        text: `✅ ${records.length} REGISTROS COPIADOS!\n\nAbra sua planilha, clique na célula A1 e pressione Ctrl+V (ou Cmd+V) para substituir sem duplicatas.`
       });
     } else {
       setStatusMsg({
         type: 'error',
-        text: 'Não foi possível copiar automaticamente. Tente utilizar o botão de baixar arquivo CSV.'
+        text: 'Não foi possível copiar automaticamente. Tente utilizar o botão de baixar CSV.'
       });
     }
   };
@@ -145,12 +181,12 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
     if (success) {
       setStatusMsg({
         type: 'success',
-        text: `✅ ${records.length} LINHAS COPIADAS (SEM CABEÇALHO)!\n\nIdeal para colar no final de uma planilha que já possui cabeçalhos na primeira linha.`
+        text: `✅ ${records.length} LINHAS COPIADAS (SEM CABEÇALHO)! Ideal para colar ao final da planilha.`
       });
     } else {
       setStatusMsg({
         type: 'error',
-        text: 'Não foi possível copiar automaticamente. Tente utilizar o botão de baixar arquivo CSV.'
+        text: 'Não foi possível copiar automaticamente. Tente utilizar o botão de baixar CSV.'
       });
     }
   };
@@ -159,7 +195,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
     downloadGoogleSheetsCsv(records);
     setStatusMsg({
       type: 'success',
-      text: `📥 Arquivo 'Comissoes_MMB_Sports_GoogleSheets.csv' baixado!\n\nPara abrir no Google Sheets sem duplicatas: Arquivo -> Importar -> Upload -> Escolher 'Substituir planilha' ou 'Substituir aba atual'.`
+      text: `📥 Arquivo 'Comissoes_MMB_Sports_GoogleSheets.csv' baixado! Importe em Arquivo -> Importar -> Substituir aba atual.`
     });
   };
 
@@ -174,7 +210,8 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
     { col: 'H', name: 'Pagamento', example: '20/08/2026 / Pendente' },
     { col: 'I', name: 'PAGO OU NÃO', example: 'SIM (PAGO) / NÃO' },
     { col: 'J', name: 'Data do contrato', example: '10/08/2026' },
-    { col: 'K', name: 'OBS', example: 'Comissão sobre contrato profissional' },
+    { col: 'K', name: 'OBS', example: 'Observações' },
+    { col: 'L', name: 'ID_APP', example: 'Identificador único (evita duplicatas)' },
   ];
 
   return (
@@ -188,26 +225,26 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
             </div>
             <div>
               <div className="flex items-center space-x-2">
-                <h3 className="text-base font-black uppercase tracking-tight">Integração Google Sheets</h3>
+                <h3 className="text-base font-black uppercase tracking-tight">Integração Google Sheets (2 Vias)</h3>
                 <span className="bg-emerald-400 text-zinc-950 text-[10px] font-black uppercase px-2 py-0.5 border border-zinc-900">
-                  Ao Vivo
+                  Tempo Real
                 </span>
               </div>
               <p className="text-xs font-bold text-zinc-400 uppercase tracking-wider">
-                Sincronize comissões e NFs diretamente na sua planilha
+                App ↔ Planilha ↔ iPhone ↔ iPad sincronizados
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="p-1.5 border-2 border-white hover:bg-zinc-800 text-white transition"
+            className="p-1.5 border-2 border-white hover:bg-zinc-800 text-white transition cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Content Body */}
-        <div className="p-6 overflow-y-auto space-y-5 text-zinc-900 text-xs font-medium">
+        <div className="p-5 sm:p-6 overflow-y-auto space-y-5 text-zinc-900 text-xs font-medium">
 
           {/* Google Account OAuth Connection Banner */}
           <div className="bg-amber-100/80 p-4 border-3 border-zinc-900 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] space-y-3">
@@ -216,11 +253,11 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
                 <div className="flex items-center space-x-2">
                   <ShieldCheck className="w-4 h-4 text-emerald-700" />
                   <span className="font-black uppercase tracking-wider text-xs text-zinc-900">
-                    Autorização Direct-Sync Google Sheets API
+                    Conexão Oficial Google Sheets (Com Permissão)
                   </span>
                 </div>
-                <p className="text-[11px] font-bold text-zinc-700 uppercase">
-                  Para que o aplicativo possa gravar e atualizar sua planilha no Google Drive em tempo real, autorize o acesso com sua conta do Google:
+                <p className="text-[11px] font-bold text-zinc-700">
+                  Conecte sua conta Google para ler e atualizar sua planilha diretamente, ou cole a URL do Apps Script abaixo para sincronização automática sem login no iPhone e iPad.
                 </p>
               </div>
             </div>
@@ -230,170 +267,54 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
                 type="button"
                 onClick={handleGoogleConnect}
                 disabled={isAuthorizing || isSyncing}
-                className="inline-flex items-center justify-center space-x-2.5 px-4 py-2.5 bg-white hover:bg-zinc-50 text-zinc-900 font-black text-xs uppercase border-2 border-zinc-900 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] active:translate-x-0.5 active:translate-y-0.5 transition disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center justify-center space-x-2.5 px-4 py-2.5 bg-white hover:bg-zinc-50 text-zinc-900 font-bold text-xs border border-zinc-400 rounded shadow-xs active:translate-x-0.5 active:translate-y-0.5 transition disabled:opacity-50 cursor-pointer"
               >
-                <svg className="w-4 h-4" viewBox="0 0 24 24">
-                  <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
-                  <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
-                  <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
-                  <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
+                <svg className="w-4 h-4" viewBox="0 0 48 48">
+                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
                 </svg>
-                <span>{isAuthorizing ? 'Conectando ao Google...' : 'Autorizar Acesso Google (OAuth)'}</span>
+                <span>{isAuthorizing ? 'Conectando...' : 'Sign in with Google'}</span>
               </button>
 
               {sheetSettings.accessToken ? (
                 <div className="inline-flex items-center space-x-1.5 bg-emerald-200 border border-zinc-900 px-3 py-1.5 text-[11px] font-black uppercase text-emerald-950">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-800" />
-                  <span>Conta Conectada & Token Ativo</span>
+                  <span>Google API Ativa neste Aparelho</span>
+                </div>
+              ) : webAppUrl.trim() ? (
+                <div className="inline-flex items-center space-x-1.5 bg-emerald-200 border border-zinc-900 px-3 py-1.5 text-[11px] font-black uppercase text-emerald-950">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-800" />
+                  <span>Apps Script Ativo (Todos Aparelhos)</span>
                 </div>
               ) : (
                 <div className="inline-flex items-center space-x-1.5 bg-amber-200 border border-zinc-900 px-3 py-1.5 text-[11px] font-bold uppercase text-amber-950">
                   <AlertCircle className="w-3.5 h-3.5 text-amber-900" />
-                  <span>Acesso Não Autorizado Ainda</span>
+                  <span>Conecte Google ou Apps Script</span>
                 </div>
               )}
             </div>
           </div>
 
-          {/* Quick Instant Transfer Section (Fail-proof) */}
-          <div className="bg-emerald-50 border-3 border-zinc-900 p-4 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center space-x-2">
-                <Sparkles className="w-4 h-4 text-emerald-600" />
-                <h4 className="font-black uppercase tracking-wider text-xs text-zinc-900">
-                  ⚡ Método 100% Garantido (Sem Erros de Permissão)
-                </h4>
-              </div>
-              <span className="text-[10px] font-black uppercase bg-emerald-400 text-zinc-950 px-2 py-0.5 border border-zinc-900">
-                Imediato
-              </span>
-            </div>
-            
-            <p className="text-[11px] font-bold text-zinc-700">
-              Para passar seus dados sem nenhuma duplicata no Google Sheets, use uma destas opções:
-            </p>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
-              <button
-                type="button"
-                onClick={handleCopyToClipboard}
-                className="inline-flex flex-col items-center justify-center p-2.5 bg-emerald-400 hover:bg-emerald-300 border-2 border-zinc-900 text-zinc-950 font-black text-xs uppercase shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] active:translate-x-0.5 active:translate-y-0.5 transition cursor-pointer text-center"
-              >
-                <div className="flex items-center space-x-1.5 mb-1">
-                  <Copy className="w-4 h-4 text-zinc-950" />
-                  <span>Substituir Tudo (A1)</span>
-                </div>
-                <span className="text-[9px] font-bold text-zinc-800 lowercase">Colar em A1 (Sobrescreve 0 duplicatas)</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleCopyRowsOnly}
-                className="inline-flex flex-col items-center justify-center p-2.5 bg-amber-300 hover:bg-amber-200 border-2 border-zinc-900 text-zinc-950 font-black text-xs uppercase shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] active:translate-x-0.5 active:translate-y-0.5 transition cursor-pointer text-center"
-              >
-                <div className="flex items-center space-x-1.5 mb-1">
-                  <Copy className="w-4 h-4 text-zinc-950" />
-                  <span>Apenas Novas Linhas</span>
-                </div>
-                <span className="text-[9px] font-bold text-zinc-800 lowercase">Para colar ao final da planilha</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleDownloadCsvFile}
-                className="inline-flex flex-col items-center justify-center p-2.5 bg-white hover:bg-zinc-100 border-2 border-zinc-900 text-zinc-900 font-black text-xs uppercase shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] active:translate-x-0.5 active:translate-y-0.5 transition cursor-pointer text-center"
-              >
-                <div className="flex items-center space-x-1.5 mb-1">
-                  <FileDown className="w-4 h-4 text-zinc-900" />
-                  <span>Baixar CSV</span>
-                </div>
-                <span className="text-[9px] font-bold text-zinc-600 lowercase">Para importar no Google Sheets</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Spreadsheet Link Input */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
+          {/* WebApp URL Input (2-Way Automatic Sync across iPhone, iPad, Desktop) */}
+          <div className="space-y-2 border-3 border-zinc-900 p-4 bg-emerald-50/70 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="block font-black text-zinc-900 uppercase tracking-widest text-xs">
-                Link da Planilha do Google Sheets
-              </label>
-              <a
-                href={sheetUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center space-x-1 text-emerald-600 font-black hover:underline uppercase text-[11px]"
-              >
-                <span>Abrir Planilha no Google</span>
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-            </div>
-            <input
-              type="text"
-              value={sheetUrl}
-              onChange={(e) => setSheetUrl(e.target.value)}
-              placeholder="https://docs.google.com/spreadsheets/d/1uHR-aXyI5q_wOc_uH8v_dkDG7LP-uziyDutEcOhElB4/edit"
-              className="w-full px-3.5 py-2.5 border-2 border-zinc-900 text-xs font-bold text-zinc-900 font-mono focus:bg-amber-50 focus:outline-none"
-            />
-            <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500 pt-0.5">
-              <span>ID Extraído: <strong className="text-zinc-900">{currentSpreadsheetId}</strong></span>
-              <span>Total Registros Locais: <strong className="text-zinc-900">{records.length}</strong></span>
-            </div>
-          </div>
-
-          {/* WebApp URL Input (Instant Sync) */}
-          <div className="space-y-2 pt-1 border-2 border-zinc-900 p-3.5 bg-zinc-50">
-            <div className="flex items-center justify-between">
-              <label className="block font-black text-zinc-900 uppercase tracking-widest text-xs">
-                URL do WebApp Google Apps Script (Alimentação Direta)
+                URL do Apps Script 2-Vias (Recomendado p/ iPhone + iPad)
               </label>
               <button
                 type="button"
                 onClick={() => {
-                  const scriptCode = `function doGet(e) {
-  return ContentService.createTextOutput(JSON.stringify({ status: "success", message: "Integração MMB Sports Ativa!" }))
-    .setMimeType(ContentService.MimeType.JSON);
-}
-
-function doPost(e) {
-  try {
-    if (!e || !e.postData || !e.postData.contents) {
-      return ContentService.createTextOutput(JSON.stringify({
-        status: "error",
-        message: "Não clique no botão 'Executar' no editor do Apps Script. O script responde automaticamente quando o app envia dados."
-      })).setMimeType(ContentService.MimeType.JSON);
-    }
-    
-    var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
-    var data = JSON.parse(e.postData.contents);
-    
-    if (data.rows && data.rows.length > 0) {
-      var lastRow = sheet.getLastRow();
-      var lastCol = sheet.getLastColumn();
-      
-      if (lastRow === 0 && data.headers) {
-        sheet.appendRow(data.headers);
-      } else if (lastRow > 1 && lastCol > 0) {
-        sheet.getRange(2, 1, lastRow - 1, lastCol).clearContent();
-      }
-      
-      data.rows.forEach(function(row) {
-        sheet.appendRow(row);
-      });
-    }
-    return ContentService.createTextOutput(JSON.stringify({ status: "success", count: data.rows ? data.rows.length : 0 }))
-      .setMimeType(ContentService.MimeType.JSON);
-  } catch (err) {
-    return ContentService.createTextOutput(JSON.stringify({ status: "error", message: err.toString() }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-}`;
-                  navigator.clipboard.writeText(scriptCode);
-                  setStatusMsg({ type: 'success', text: 'Código do Google Apps Script copiado para a área de transferência!' });
+                  navigator.clipboard.writeText(APPS_SCRIPT_TWO_WAY_CODE);
+                  setStatusMsg({
+                    type: 'success',
+                    text: 'Código 2-Vias do Google Apps Script copiado! Cole em Extensões > Apps Script na sua planilha e clique em Implantar > Nova implantação.'
+                  });
                 }}
-                className="px-2.5 py-1 bg-amber-400 hover:bg-amber-300 text-zinc-950 font-black text-[10px] uppercase border border-zinc-900 shadow-[1px_1px_0px_0px_rgba(0,0,0,1)] active:translate-x-0.5 active:translate-y-0.5"
+                className="px-2.5 py-1 bg-amber-400 hover:bg-amber-300 text-zinc-950 font-black text-[10px] uppercase border-2 border-zinc-900 shadow-[1px_1px_0px_0px_rgba(0,0,0,1)] active:translate-x-0.5 active:translate-y-0.5 cursor-pointer"
               >
-                Copiar Código do Apps Script
+                Copiar Código 2-Vias do Apps Script
               </button>
             </div>
 
@@ -402,26 +323,66 @@ function doPost(e) {
               value={webAppUrl}
               onChange={(e) => setWebAppUrl(e.target.value)}
               placeholder="https://script.google.com/macros/s/.../exec"
-              className="w-full px-3.5 py-2.5 border-2 border-zinc-900 text-xs font-bold text-zinc-900 font-mono focus:bg-amber-50 focus:outline-none"
+              className="w-full px-3.5 py-2.5 bg-white border-2 border-zinc-900 text-xs font-bold text-zinc-900 font-mono focus:bg-amber-50 focus:outline-none"
             />
-            
-            <div className="text-[11px] font-bold text-zinc-600 space-y-1">
-              <p className="text-zinc-900 uppercase">Passo a passo sem erro para implantar no Apps Script:</p>
+
+            <div className="text-[11px] font-bold text-zinc-700 space-y-1">
+              <p className="text-zinc-900 uppercase">Por que usar o link Apps Script acima? Ele sincroniza os 2 lados automaticamente no iPhone e iPad sem pedir login:</p>
               <ol className="list-decimal list-inside space-y-0.5 font-normal text-zinc-700">
-                <li>Na sua planilha no Google Sheets, acesse <strong className="font-black text-zinc-900">Extensões &gt; Apps Script</strong></li>
-                <li>Apague tudo que estiver no arquivo e cole o código copiado pelo botão acima.</li>
-                <li><strong className="text-rose-600 font-black">ATENÇÃO:</strong> Não clique no botão "Executar" no editor (ele dará erro por falta de dados).</li>
-                <li>No canto superior direito, clique em <strong className="font-black text-zinc-900">Implantar &gt; Nova implantação</strong></li>
-                <li>Selecione o tipo <strong className="font-black text-zinc-900">App da Web</strong></li>
-                <li>Em "Executar como": selecione <strong className="font-black text-zinc-900">Eu (seu e-mail)</strong></li>
-                <li>Em "Quem pode acessar": selecione <strong className="font-black text-zinc-900">Qualquer pessoa (Anyone)</strong></li>
-                <li>Clique em <strong className="font-black text-zinc-900">Implantar</strong>, autorize as permissões da sua conta e copie a URL do Web App gerada.</li>
+                <li>Na planilha, clique em <strong className="font-black text-zinc-900">Extensões &gt; Apps Script</strong>, apague tudo e cole o código copiado acima.</li>
+                <li>Clique em <strong className="font-black text-zinc-900">Implantar &gt; Nova implantação &gt; App da Web</strong>.</li>
+                <li>Executar como: <strong className="font-black text-zinc-900">Eu</strong> | Quem pode acessar: <strong className="font-black text-zinc-900">Qualquer pessoa</strong>.</li>
+                <li>Cole a URL gerada no campo acima e clique em <strong className="font-black text-zinc-900">Salvar Configurações</strong> (ela será sincronizada automaticamente para o seu iPad!).</li>
               </ol>
             </div>
           </div>
 
+          {/* Spreadsheet Link & Tab Input */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="sm:col-span-2 space-y-1">
+              <div className="flex items-center justify-between">
+                <label className="block font-black text-zinc-900 uppercase tracking-widest text-xs">
+                  Link da Planilha Google Sheets
+                </label>
+                <a
+                  href={sheetUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center space-x-1 text-emerald-700 font-black hover:underline uppercase text-[11px]"
+                >
+                  <span>Abrir Planilha</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              </div>
+              <input
+                type="text"
+                value={sheetUrl}
+                onChange={(e) => setSheetUrl(e.target.value)}
+                placeholder="https://docs.google.com/spreadsheets/d/.../edit"
+                className="w-full px-3 py-2 border-2 border-zinc-900 text-xs font-bold text-zinc-900 font-mono focus:bg-amber-50 focus:outline-none"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="block font-black text-zinc-900 uppercase tracking-widest text-xs">
+                Nome da Aba
+              </label>
+              <input
+                type="text"
+                value={sheetName}
+                onChange={(e) => setSheetName(e.target.value)}
+                placeholder="Página1"
+                className="w-full px-3 py-2 border-2 border-zinc-900 text-xs font-bold text-zinc-900 focus:bg-amber-50 focus:outline-none"
+              />
+            </div>
+          </div>
+          <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500 -mt-3">
+            <span>ID Extraído: <strong className="text-zinc-900">{currentSpreadsheetId}</strong></span>
+            <span>Registros no App: <strong className="text-zinc-900">{records.length}</strong></span>
+          </div>
+
           {/* Toggle Auto Sync */}
-          <div className="bg-emerald-50 p-4 border-2 border-zinc-900 space-y-3">
+          <div className="bg-zinc-50 p-3.5 border-2 border-zinc-900">
             <label className="flex items-start space-x-3 cursor-pointer">
               <input
                 type="checkbox"
@@ -431,34 +392,103 @@ function doPost(e) {
               />
               <div>
                 <span className="text-xs font-black uppercase tracking-wider text-zinc-900">
-                  Sincronização Automática em Tempo Real
+                  Sincronização Bidirecional Automática em Tempo Real
                 </span>
-                <p className="text-[11px] font-bold text-zinc-700 uppercase mt-0.5">
-                  Alimentar e atualizar a planilha do Google Sheets no exato momento de cada inclusão, edição ou leitura de PDF no aplicativo.
+                <p className="text-[11px] font-bold text-zinc-600 mt-0.5">
+                  Sempre que você incluir, editar ou pagar no App, envia para a planilha. E o que for preenchido na planilha é puxado para o App automaticamente.
                 </p>
               </div>
             </label>
           </div>
 
+          {/* Explicit Confirmation Dialog before overwriting Google Sheets */}
+          {showOverwriteConfirm && (
+            <div className="p-4 bg-amber-100 border-3 border-zinc-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] space-y-3">
+              <div className="flex items-center space-x-2 text-zinc-950">
+                <AlertTriangle className="w-5 h-5 text-amber-700 flex-shrink-0" />
+                <span className="font-black uppercase text-xs">
+                  Confirmar Atualização da Planilha Google Sheets?
+                </span>
+              </div>
+              <p className="text-[11px] font-bold text-zinc-800">
+                Isso irá atualizar a aba <strong>"{sheetName || 'Página1'}"</strong> da sua planilha Google Sheets com os <strong>{records.length}</strong> registros atuais do aplicativo (mantendo o cabeçalho na linha 1).
+              </p>
+              <div className="flex items-center justify-end space-x-2">
+                <button
+                  type="button"
+                  onClick={() => setShowOverwriteConfirm(false)}
+                  className="px-3 py-1.5 bg-white border-2 border-zinc-900 font-black uppercase text-[11px] hover:bg-zinc-100 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={executeConfirmedSync}
+                  className="px-4 py-1.5 bg-emerald-400 border-2 border-zinc-900 font-black uppercase text-[11px] hover:bg-emerald-300 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] cursor-pointer"
+                >
+                  Confirmar Envio ({records.length})
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Actions: Sync / Import */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
             <button
-              onClick={handleSyncNow}
+              type="button"
+              onClick={() => setShowOverwriteConfirm(true)}
               disabled={isSyncing}
-              className="inline-flex items-center justify-center space-x-2 p-3 bg-emerald-400 hover:bg-emerald-300 border-2 border-zinc-900 text-zinc-950 font-black uppercase tracking-wider text-xs shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition disabled:opacity-50"
+              className="inline-flex items-center justify-center space-x-2 p-3 bg-emerald-400 hover:bg-emerald-300 border-2 border-zinc-900 text-zinc-950 font-black uppercase tracking-wider text-xs shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition disabled:opacity-50 cursor-pointer"
             >
               <Upload className="w-4 h-4 text-zinc-950" />
-              <span>{isSyncing ? 'Sincronizando...' : 'Enviar Dados ao Google Sheets'}</span>
+              <span>{isSyncing ? 'Sincronizando...' : 'Enviar App → Planilha'}</span>
             </button>
 
             <button
+              type="button"
               onClick={handleImportNow}
               disabled={isSyncing}
-              className="inline-flex items-center justify-center space-x-2 p-3 bg-white hover:bg-zinc-100 border-2 border-zinc-900 text-zinc-900 font-black uppercase tracking-wider text-xs shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition disabled:opacity-50"
+              className="inline-flex items-center justify-center space-x-2 p-3 bg-amber-300 hover:bg-amber-200 border-2 border-zinc-900 text-zinc-950 font-black uppercase tracking-wider text-xs shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition disabled:opacity-50 cursor-pointer"
             >
-              <Download className="w-4 h-4 text-zinc-900" />
-              <span>Importar do Google Sheets</span>
+              <Download className="w-4 h-4 text-zinc-950" />
+              <span>{isSyncing ? 'Lendo...' : 'Puxar Planilha → App'}</span>
             </button>
+          </div>
+
+          {/* Quick Instant Transfer Section (Copy / CSV Fallback) */}
+          <div className="bg-zinc-50 border-2 border-zinc-900 p-3.5 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-black uppercase tracking-wider text-[11px] text-zinc-900 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
+                Transferência Manual Rápida (Cópia / CSV)
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={handleCopyToClipboard}
+                className="inline-flex items-center justify-center space-x-1.5 p-2 bg-white hover:bg-zinc-100 border-2 border-zinc-900 text-zinc-900 font-black text-[11px] uppercase cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copiar Tudo (A1)</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleCopyRowsOnly}
+                className="inline-flex items-center justify-center space-x-1.5 p-2 bg-white hover:bg-zinc-100 border-2 border-zinc-900 text-zinc-900 font-black text-[11px] uppercase cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Só Linhas</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadCsvFile}
+                className="inline-flex items-center justify-center space-x-1.5 p-2 bg-white hover:bg-zinc-100 border-2 border-zinc-900 text-zinc-900 font-black text-[11px] uppercase cursor-pointer"
+              >
+                <FileDown className="w-3.5 h-3.5" />
+                <span>Baixar CSV</span>
+              </button>
+            </div>
           </div>
 
           {/* Status Message */}
@@ -480,20 +510,20 @@ function doPost(e) {
           )}
 
           {/* Column Mapping Table */}
-          <div className="space-y-2 pt-2">
+          <div className="space-y-2 pt-1">
             <div className="flex items-center space-x-2">
               <Layers className="w-4 h-4 text-zinc-900" />
               <h4 className="font-black uppercase tracking-wider text-xs text-zinc-900">
-                Mapeamento das Colunas na Planilha
+                Colunas Mapeadas (2 Vias)
               </h4>
             </div>
-            <div className="border-2 border-zinc-900 rounded-none overflow-hidden max-h-48 overflow-y-auto">
+            <div className="border-2 border-zinc-900 overflow-hidden max-h-40 overflow-y-auto">
               <table className="w-full text-left font-mono text-[11px]">
                 <thead className="bg-zinc-900 text-white font-black uppercase sticky top-0">
                   <tr>
                     <th className="p-2 border-r border-zinc-700 w-12 text-center">Coluna</th>
                     <th className="p-2 border-r border-zinc-700">Campo no App</th>
-                    <th className="p-2">Exemplo de Dado</th>
+                    <th className="p-2">Exemplo</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-300 bg-white">
@@ -523,15 +553,15 @@ function doPost(e) {
           <div className="flex space-x-2">
             <button
               onClick={onClose}
-              className="px-4 py-2 border-2 border-zinc-900 text-zinc-900 font-black uppercase text-xs tracking-wider hover:bg-zinc-200 transition"
+              className="px-4 py-2 border-2 border-zinc-900 text-zinc-900 font-black uppercase text-xs tracking-wider hover:bg-zinc-200 transition cursor-pointer"
             >
               Fechar
             </button>
             <button
               onClick={handleSave}
-              className="px-5 py-2 bg-zinc-900 text-white font-black uppercase text-xs tracking-wider border-2 border-zinc-900 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:bg-zinc-800 transition"
+              className="px-5 py-2 bg-zinc-900 text-white font-black uppercase text-xs tracking-wider border-2 border-zinc-900 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] hover:bg-zinc-800 transition cursor-pointer"
             >
-              Salvar Configurações
+              Salvar e Sincronizar
             </button>
           </div>
         </div>

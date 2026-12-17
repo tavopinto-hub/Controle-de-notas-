@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Header } from './components/Header';
 import { StatsOverview } from './components/StatsOverview';
 import { ContractUploader } from './components/ContractUploader';
@@ -17,16 +17,21 @@ import { RecordModal } from './components/RecordModal';
 import { DuplicateModal, DuplicateOptions } from './components/DuplicateModal';
 import { initialRecords } from './data/initialRecords';
 import { CommissionRecord, ContractAnalysisResult, AppNotification, EmailSettings, GoogleSheetSettings } from './types';
-import { Sparkles, CheckCircle2, AlertTriangle, FileSpreadsheet, ExternalLink, RefreshCw, Trash2, LayoutDashboard, FileText } from 'lucide-react';
-import { initAuth, getCachedAccessToken, googleSignIn } from './lib/googleAuth';
+import { Sparkles, CheckCircle2, FileSpreadsheet, RefreshCw, Trash2, LayoutDashboard } from 'lucide-react';
+import { initAuth, getCachedAccessToken, clearCachedAccessToken, googleSignIn } from './lib/googleAuth';
 import { getRecordYear } from './utils/dateUtils';
-import { normalizeRecordsClubeAtleta, cleanClubeAndAtleta, propagateAthleteInfoToAllRecords, propagateAllAthletesAcrossAllRecords } from './utils/athleteUtils';
-import { fetchSheetRecordsDirectly } from './utils/sheetsClient';
-import { 
-  subscribeToRecords, 
-  saveRecordToFirestore, 
-  saveBatchRecordsToFirestore, 
+import { normalizeRecordsClubeAtleta, cleanClubeAndAtleta, propagateAthleteInfoToAllRecords } from './utils/athleteUtils';
+import {
+  fetchSheetRecordsDirectly,
+  parseSheetMatrixToRecords,
+  mergeSheetRecordsWithAppRecords
+} from './utils/sheetsClient';
+import {
+  subscribeToRecords,
+  saveRecordToFirestore,
+  saveBatchRecordsToFirestore,
   deleteRecordFromFirestore,
+  deleteBatchRecordsFromFirestore,
   seedFirestoreRecords,
   subscribeToSheetSettings,
   saveSheetSettingsToFirestore,
@@ -180,10 +185,12 @@ export default function App() {
       const saved = localStorage.getItem(STORAGE_KEY_SHEETS);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (!parsed.spreadsheetId || parsed.spreadsheetId === '1uHR-aXyI5q_wOc_uH8v_dkDG7LP-uziyDutEcOhElB4') {
-          return { ...parsed, ...defaultSettings };
+        // Never restore transient OAuth tokens from storage
+        const { accessToken: _discarded, ...rest } = parsed || {};
+        if (!rest.spreadsheetId || rest.spreadsheetId === '1uHR-aXyI5q_wOc_uH8v_dkDG7LP-uziyDutEcOhElB4') {
+          return { ...rest, ...defaultSettings };
         }
-        return parsed;
+        return { ...defaultSettings, ...rest };
       }
     } catch (e) {
       console.error(e);
@@ -243,6 +250,54 @@ export default function App() {
   const [selectedRecord, setSelectedRecord] = useState<CommissionRecord | null>(null);
   const [recordToDelete, setRecordToDelete] = useState<CommissionRecord | null>(null);
   const [isSheetsSyncing, setIsSheetsSyncing] = useState(false);
+  const [cloudStatus, setCloudStatus] = useState<'connecting' | 'synced' | 'error'>('connecting');
+
+  // Always-fresh refs to prevent stale closures in Firestore listeners & async Sheet polls
+  const recordsRef = useRef<CommissionRecord[]>(records);
+  const sheetSettingsRef = useRef<GoogleSheetSettings>(sheetSettings);
+  const isSheetsSyncingRef = useRef(false);
+  const firestoreReadyRef = useRef(false);
+  const hasRunInitialSheetSyncRef = useRef(false);
+
+  useEffect(() => {
+    recordsRef.current = records;
+  }, [records]);
+
+  useEffect(() => {
+    sheetSettingsRef.current = sheetSettings;
+  }, [sheetSettings]);
+
+  const showToast = useCallback((message: string, type: 'success' | 'info' | 'error' = 'success') => {
+    setToast({ message, type });
+    setTimeout(() => setToast(null), 4500);
+  }, []);
+
+  const persistSheetSettingsLocally = (next: GoogleSheetSettings) => {
+    try {
+      const { accessToken: _omitToken, ...persistable } = next;
+      localStorage.setItem(STORAGE_KEY_SHEETS, JSON.stringify(persistable));
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  // Explicit settings updater (avoids Firestore feedback loops)
+  const handleUpdateSheetSettings = useCallback((nextSettings: GoogleSheetSettings) => {
+    sheetSettingsRef.current = nextSettings;
+    setSheetSettings(nextSettings);
+    persistSheetSettingsLocally(nextSettings);
+    saveSheetSettingsToFirestore(nextSettings).catch((e) => console.warn('Firestore sheet settings sync:', e));
+  }, []);
+
+  const handleUpdateEmailSettings = useCallback((nextEmailSettings: EmailSettings) => {
+    setEmailSettings(nextEmailSettings);
+    try {
+      localStorage.setItem(STORAGE_KEY_EMAIL, JSON.stringify(nextEmailSettings));
+    } catch (e) {
+      console.error(e);
+    }
+    saveEmailSettingsToFirestore(nextEmailSettings).catch((e) => console.warn('Firestore email settings sync:', e));
+  }, []);
 
   // Sync records to localStorage
   useEffect(() => {
@@ -253,16 +308,123 @@ export default function App() {
     }
   }, [records]);
 
+  // Google Sheets Import handler (Sheet -> App + Firestore, without creating duplicates)
+  const handleImportFromSheets = useCallback(async (options?: { silent?: boolean; settingsOverride?: GoogleSheetSettings }): Promise<void> => {
+    const silent = options?.silent ?? false;
+    const activeSettings = options?.settingsOverride || sheetSettingsRef.current;
+
+    if (!activeSettings.spreadsheetId && !activeSettings.webAppUrl) {
+      if (!silent) showToast('Informe o link da planilha do Google Sheets primeiro.', 'info');
+      return;
+    }
+
+    if (isSheetsSyncingRef.current) return;
+    isSheetsSyncingRef.current = true;
+    setIsSheetsSyncing(true);
+
+    try {
+      const activeToken = activeSettings.accessToken || getCachedAccessToken();
+      let loadedRecords: CommissionRecord[] = [];
+      let serverResponded = false;
+      let serverAuthRequired = false;
+
+      // 1. Server API route (OAuth API v4 -> Apps Script WebApp ?action=read -> GViz)
+      try {
+        const res = await fetch('/api/sheets/read', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            spreadsheetId: activeSettings.spreadsheetId,
+            sheetName: activeSettings.sheetName,
+            webAppUrl: activeSettings.webAppUrl,
+            accessToken: activeToken
+          })
+        });
+        if (res.ok) {
+          serverResponded = true;
+          const data = await res.json();
+          if (data.authRequired) {
+            serverAuthRequired = true;
+          }
+          if (data.success && Array.isArray(data.rows) && data.rows.length > 0) {
+            loadedRecords = parseSheetMatrixToRecords(data.rows);
+          } else if (data.success && Array.isArray(data.records) && data.records.length > 0) {
+            loadedRecords = data.records;
+          }
+        }
+      } catch (serverErr) {
+        console.warn('Server sheets read endpoint failed:', serverErr);
+      }
+
+      // 2. Fallback to direct browser GViz only if server endpoint itself was unreachable
+      if (!serverResponded && loadedRecords.length === 0 && activeSettings.spreadsheetId) {
+        try {
+          loadedRecords = await fetchSheetRecordsDirectly(activeSettings.spreadsheetId);
+        } catch (directErr) {
+          if (!silent) {
+            console.warn('Direct Google Sheets fetch skipped:', directErr);
+          }
+        }
+      }
+
+      if (loadedRecords.length > 0) {
+        const currentAppRecords = recordsRef.current;
+        const { merged, addedCount, updatedCount, hasChanges } = mergeSheetRecordsWithAppRecords(
+          currentAppRecords,
+          loadedRecords
+        );
+        const normalizedMerged = normalizeRecordsClubeAtleta(deduplicateRecords(merged));
+
+        if (hasChanges) {
+          recordsRef.current = normalizedMerged;
+          setRecords(normalizedMerged);
+          saveBatchRecordsToFirestore(normalizedMerged).catch((err) => {
+            console.warn('Firestore import sync:', err);
+            showToast('Erro ao salvar alterações da planilha na nuvem.', 'error');
+          });
+          showToast(
+            `Google Sheets -> App: +${addedCount} nova(s), ${updatedCount} atualizada(s)!`,
+            'success'
+          );
+        } else if (!silent) {
+          showToast('Tudo sincronizado! Nenhuma novidade na planilha do Google Sheets.', 'info');
+        }
+      } else if (!silent) {
+        if (serverAuthRequired) {
+          showToast('Conecte sua conta Google ou salve a URL do Apps Script no botão "Sheets" para ler a planilha.', 'info');
+        } else {
+          showToast('Nenhum registro encontrado na planilha do Google Sheets.', 'info');
+        }
+      }
+    } catch (err: any) {
+      console.error('Erro ao importar do Google Sheets:', err);
+      if (!silent) {
+        showToast(`Aviso: ${err.message || 'Erro ao ler a planilha'}`, 'info');
+      }
+    } finally {
+      isSheetsSyncingRef.current = false;
+      setIsSheetsSyncing(false);
+    }
+  }, [showToast]);
+
   // Real-time Firestore synchronization for iPhone, iPad, and Desktop
   useEffect(() => {
     const unsubscribe = subscribeToRecords(
       (firestoreRecords) => {
+        setCloudStatus('synced');
         if (Array.isArray(firestoreRecords)) {
-          setRecords(normalizeRecordsClubeAtleta(deduplicateRecords(firestoreRecords)));
+          const cleaned = normalizeRecordsClubeAtleta(deduplicateRecords(firestoreRecords));
+          recordsRef.current = cleaned;
+          setRecords(cleaned);
+        }
+        firestoreReadyRef.current = true;
+        if (!hasRunInitialSheetSyncRef.current && (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl)) {
+          hasRunInitialSheetSyncRef.current = true;
+          handleImportFromSheets({ silent: true }).catch(() => {});
         }
       },
       () => {
-        // If Firestore is empty on first run, seed with local or initial records
+        setCloudStatus('synced');
         const initial = (() => {
           try {
             const saved = localStorage.getItem(STORAGE_KEY_RECORDS);
@@ -279,94 +441,128 @@ export default function App() {
           return initialRecords;
         })();
         const cleanInitial = normalizeRecordsClubeAtleta(deduplicateRecords(initial));
+        recordsRef.current = cleanInitial;
         setRecords(cleanInitial);
-        seedFirestoreRecords(cleanInitial).catch(err => console.warn('Erro ao popular Firestore inicial:', err));
+        firestoreReadyRef.current = true;
+        seedFirestoreRecords(cleanInitial).catch((err) => console.warn('Erro ao popular Firestore inicial:', err));
+        if (!hasRunInitialSheetSyncRef.current && (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl)) {
+          hasRunInitialSheetSyncRef.current = true;
+          handleImportFromSheets({ silent: true }).catch(() => {});
+        }
+      },
+      (err) => {
+        setCloudStatus('error');
+        console.warn('Erro de conexão com a nuvem Firestore:', err);
       }
     );
 
     return () => unsubscribe();
-  }, []);
+  }, [handleImportFromSheets]);
 
   // Real-time Sheet Settings synchronization across all devices (iPhone, iPad, Desktop)
   useEffect(() => {
     const unsub = subscribeToSheetSettings((remoteSheets) => {
-      if (remoteSheets && remoteSheets.spreadsheetId) {
-        if (remoteSheets.spreadsheetId === '1uHR-aXyI5q_wOc_uH8v_dkDG7LP-uziyDutEcOhElB4') {
-          remoteSheets.spreadsheetId = '1a3htxEDuwXFKlP1EZLT8ANAOYnY-oXX_pejinjDHK1A';
-          remoteSheets.spreadsheetUrl = 'https://docs.google.com/spreadsheets/d/1a3htxEDuwXFKlP1EZLT8ANAOYnY-oXX_pejinjDHK1A/edit?gid=0#gid=0';
+      if (remoteSheets && (remoteSheets.spreadsheetId || remoteSheets.webAppUrl)) {
+        const sanitizedRemote = { ...remoteSheets };
+        if (sanitizedRemote.spreadsheetId === '1uHR-aXyI5q_wOc_uH8v_dkDG7LP-uziyDutEcOhElB4') {
+          sanitizedRemote.spreadsheetId = '1a3htxEDuwXFKlP1EZLT8ANAOYnY-oXX_pejinjDHK1A';
+          sanitizedRemote.spreadsheetUrl = 'https://docs.google.com/spreadsheets/d/1a3htxEDuwXFKlP1EZLT8ANAOYnY-oXX_pejinjDHK1A/edit?gid=0#gid=0';
         }
-        setSheetSettings(prev => ({ ...prev, ...remoteSheets }));
+        setSheetSettings((prev) => {
+          const merged: GoogleSheetSettings = {
+            ...prev,
+            ...sanitizedRemote,
+            accessToken: prev.accessToken || getCachedAccessToken() || undefined
+          };
+          sheetSettingsRef.current = merged;
+          persistSheetSettingsLocally(merged);
+          return merged;
+        });
       }
     });
     return () => unsub();
   }, []);
-
-  // Sync sheetSettings to localStorage & Firestore
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_SHEETS, JSON.stringify(sheetSettings));
-      saveSheetSettingsToFirestore(sheetSettings).catch(e => console.warn("Firestore sheet settings sync:", e));
-    } catch (e) {
-      console.error(e);
-    }
-  }, [sheetSettings]);
 
   // Real-time Email Settings synchronization across all devices
   useEffect(() => {
     const unsub = subscribeToEmailSettings((remoteEmail) => {
       if (remoteEmail && remoteEmail.userEmail) {
-        setEmailSettings(prev => ({ ...prev, ...remoteEmail }));
+        setEmailSettings((prev) => {
+          const merged = { ...prev, ...remoteEmail };
+          try {
+            localStorage.setItem(STORAGE_KEY_EMAIL, JSON.stringify(merged));
+          } catch (e) {
+            console.error(e);
+          }
+          return merged;
+        });
       }
     });
     return () => unsub();
   }, []);
 
-  // Sync emailSettings to localStorage & Firestore
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_EMAIL, JSON.stringify(emailSettings));
-      saveEmailSettingsToFirestore(emailSettings).catch(e => console.warn("Firestore email settings sync:", e));
-    } catch (e) {
-      console.error(e);
-    }
-  }, [emailSettings]);
-
-  // Initialize Auth listener & auto-import
+  // Initialize Auth listener
   useEffect(() => {
     const unsubscribe = initAuth((_user, token) => {
-      setSheetSettings(prev => ({ ...prev, accessToken: token, isConnected: true }));
+      setSheetSettings((prev) => {
+        const next = { ...prev, accessToken: token, isConnected: true };
+        sheetSettingsRef.current = next;
+        return next;
+      });
     });
     return () => unsubscribe();
   }, []);
 
-  // Auto-import records from Google Sheets on initial load
+  // Automatic 2-way background polling (Google Sheets -> App -> Firestore) when connected
   useEffect(() => {
-    if (sheetSettings.spreadsheetId) {
-      handleImportFromSheets().catch(err => {
-        console.warn('Auto-import do Google Sheets ao iniciar:', err);
-      });
-    }
-  }, [sheetSettings.spreadsheetId]);
+    const canAutoPull = () => {
+      const s = sheetSettingsRef.current;
+      return firestoreReadyRef.current && Boolean(s.spreadsheetId) && Boolean(s.webAppUrl || s.accessToken || getCachedAccessToken());
+    };
 
-  const showToast = (message: string, type: 'success' | 'info' | 'error' = 'success') => {
-    setToast({ message, type });
-    setTimeout(() => setToast(null), 4500);
-  };
+    const intervalId = window.setInterval(() => {
+      if (canAutoPull() && document.visibilityState === 'visible') {
+        handleImportFromSheets({ silent: true }).catch(() => {});
+      }
+    }, 30000);
 
-  // Google Sheets Sync handler
-  const handleSyncToSheets = async (targetRecords?: CommissionRecord[], isUserInitiated: boolean = false) => {
+    const handleFocusOrVisible = () => {
+      if (document.visibilityState === 'visible' && canAutoPull()) {
+        handleImportFromSheets({ silent: true }).catch(() => {});
+      }
+    };
+
+    window.addEventListener('focus', handleFocusOrVisible);
+    document.addEventListener('visibilitychange', handleFocusOrVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleFocusOrVisible);
+      document.removeEventListener('visibilitychange', handleFocusOrVisible);
+    };
+  }, [handleImportFromSheets]);
+
+  // Google Sheets Push handler (App -> Google Sheets)
+  const handleSyncToSheets = useCallback(async (
+    targetRecords?: CommissionRecord[],
+    isUserInitiated: boolean = false,
+    settingsOverride?: GoogleSheetSettings
+  ): Promise<boolean> => {
+    if (isSheetsSyncingRef.current) return false;
+    isSheetsSyncingRef.current = true;
     setIsSheetsSyncing(true);
+
     try {
-      const recordsToSync = targetRecords || records;
-      let activeToken = sheetSettings.accessToken || getCachedAccessToken();
+      const activeSettings = settingsOverride || sheetSettingsRef.current;
+      const recordsToSync = targetRecords || recordsRef.current;
+      let activeToken = activeSettings.accessToken || getCachedAccessToken();
 
       let res = await fetch('/api/sheets/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          spreadsheetId: sheetSettings.spreadsheetId,
-          sheetName: sheetSettings.sheetName,
-          webAppUrl: sheetSettings.webAppUrl,
+          spreadsheetId: activeSettings.spreadsheetId,
+          sheetName: activeSettings.sheetName,
+          webAppUrl: activeSettings.webAppUrl,
           accessToken: activeToken,
           records: recordsToSync
         })
@@ -374,20 +570,22 @@ export default function App() {
 
       let data = await res.json();
 
-      // If auth is required and user initiated, trigger 1-click Google popup login
+      if (res.status === 401 || data.authRequired) {
+        clearCachedAccessToken();
+      }
+
+      // If auth is required and user explicitly clicked sync, trigger 1-click Google popup login
       if (data.authRequired && isUserInitiated) {
         try {
           const { accessToken } = await googleSignIn();
           activeToken = accessToken;
-          const updatedSettings = {
-            ...sheetSettings,
+          const updatedSettings: GoogleSheetSettings = {
+            ...activeSettings,
             accessToken,
             isConnected: true
           };
-          setSheetSettings(updatedSettings);
-          localStorage.setItem(STORAGE_KEY_SHEETS, JSON.stringify(updatedSettings));
+          handleUpdateSheetSettings(updatedSettings);
 
-          // Retry sync with new token
           res = await fetch('/api/sheets/sync', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -400,95 +598,84 @@ export default function App() {
             })
           });
           data = await res.json();
-        } catch (authErr) {
-          console.warn("User cancelled or failed Google Sign in:", authErr);
+        } catch (authErr: any) {
+          console.warn('User cancelled or failed Google Sign in:', authErr);
+          if (authErr?.message) {
+            showToast(authErr.message, 'info');
+            return false;
+          }
         }
       }
 
       if (!res.ok || !data.success) {
         if (data.authRequired) {
-          showToast(`⚠️ Clique em 'Sheets' para autorizar sua conta Google e enviar os dados para a planilha.`, 'info');
-          return;
+          showToast(
+            isUserInitiated
+              ? 'Autorize sua conta Google ou salve a URL do Apps Script no botão "Sheets" para enviar à planilha.'
+              : 'Salvo na nuvem (iPhone/iPad). Configure o Apps Script no botão "Sheets" para gravar também no Google Sheets.',
+            'info'
+          );
+          return false;
         }
         throw new Error(data.error || data.message || 'Falha ao sincronizar com Google Sheets');
       }
 
-      setSheetSettings(prev => ({
-        ...prev,
+      handleUpdateSheetSettings({
+        ...activeSettings,
+        accessToken: activeToken || activeSettings.accessToken,
         lastSyncedAt: new Date().toISOString(),
         isConnected: true
-      }));
+      });
 
       showToast(`Google Sheets atualizado em tempo real (${recordsToSync.length} comissões)!`, 'success');
+      return true;
     } catch (err: any) {
-      console.error("Erro ao sincronizar com Google Sheets:", err);
-      showToast(`Atenção ao alimentar Google Sheets: ${err.message || 'Autorize a conta no modal Sheets'}`, 'info');
+      console.error('Erro ao sincronizar com Google Sheets:', err);
+      showToast(`Atenção ao alimentar Google Sheets: ${err.message || 'Verifique a conexão no modal Sheets'}`, 'info');
+      return false;
     } finally {
+      isSheetsSyncingRef.current = false;
       setIsSheetsSyncing(false);
     }
-  };
+  }, [handleUpdateSheetSettings, showToast]);
 
-  // Google Sheets Import handler (merges with local PDF records)
-  const handleImportFromSheets = async () => {
-    setIsSheetsSyncing(true);
+  // Manual Cloud Sync button in Header
+  const handleForceCloudSync = useCallback(async () => {
+    setCloudStatus('connecting');
     try {
-      let loadedRecords: CommissionRecord[] = [];
-
-      // 1. Try server API route first
-      try {
-        const res = await fetch('/api/sheets/read', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            spreadsheetId: sheetSettings.spreadsheetId
-          })
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.success && Array.isArray(data.records) && data.records.length > 0) {
-            loadedRecords = data.records;
-          }
-        }
-      } catch (serverErr) {
-        console.warn("Server sheets endpoint unaccessible, trying direct browser fetch...", serverErr);
-      }
-
-      // 2. Client-side direct GViz fallback if server endpoint was skipped or failed
-      if (loadedRecords.length === 0 && sheetSettings.spreadsheetId) {
-        try {
-          loadedRecords = await fetchSheetRecordsDirectly(sheetSettings.spreadsheetId);
-        } catch (directErr) {
-          console.error("Erro no fetch direto do Google Sheets:", directErr);
-        }
-      }
-
-      if (loadedRecords.length > 0) {
-        const mergedList = deduplicateRecords([...records, ...loadedRecords]);
-        setRecords(mergedList);
-        saveBatchRecordsToFirestore(mergedList).catch(err => console.warn('Firestore import sync:', err));
-        showToast(`${loadedRecords.length} comissões carregadas da planilha do Google Sheets!`, 'success');
+      await saveBatchRecordsToFirestore(recordsRef.current);
+      setCloudStatus('synced');
+      if (sheetSettingsRef.current.webAppUrl || sheetSettingsRef.current.accessToken || getCachedAccessToken()) {
+        await handleImportFromSheets({ silent: false });
       } else {
-        showToast('Nenhum registro encontrado na planilha do Google Sheets.', 'info');
+        showToast('Nuvem sincronizada entre todos os dispositivos!', 'success');
       }
-    } catch (err: any) {
-      console.error("Erro ao importar do Google Sheets:", err);
-      showToast(`Aviso: ${err.message || 'Erro ao ler a planilha'}`, 'info');
-    } finally {
-      setIsSheetsSyncing(false);
+    } catch (err) {
+      setCloudStatus('error');
+      showToast('Falha ao sincronizar com a nuvem. Verifique sua internet.', 'error');
     }
-  };
+  }, [handleImportFromSheets, showToast]);
 
   // Manual Deduplication handler
   const handleDeduplicateRecords = () => {
-    const beforeCount = records.length;
-    const cleaned = deduplicateRecords(records);
+    const current = recordsRef.current;
+    const beforeCount = current.length;
+    const cleaned = deduplicateRecords(current);
     const removedCount = beforeCount - cleaned.length;
+    const keptIds = new Set(cleaned.map((r) => r.id));
+    const removedIds = current.filter((r) => !keptIds.has(r.id)).map((r) => r.id);
+
+    recordsRef.current = cleaned;
     setRecords(cleaned);
-    saveBatchRecordsToFirestore(cleaned).catch(err => console.warn('Firestore deduplicate sync:', err));
+    saveBatchRecordsToFirestore(cleaned).catch((err) => console.warn('Firestore deduplicate sync:', err));
+    if (removedIds.length > 0) {
+      deleteBatchRecordsFromFirestore(removedIds).catch((err) => console.warn('Firestore batch delete sync:', err));
+    }
+
     if (removedCount > 0) {
       showToast(`Removidas ${removedCount} parcela(s) duplicada(s) com sucesso!`, 'success');
-      if (sheetSettings.spreadsheetId) {
-        handleSyncToSheets(cleaned).catch(e => console.warn('Sync notice:', e));
+      if (sheetSettingsRef.current.spreadsheetId) {
+        handleSyncToSheets(cleaned).catch((e) => console.warn('Sync notice:', e));
       }
     } else {
       showToast('Nenhuma parcela duplicada encontrada na planilha.', 'info');
@@ -497,16 +684,21 @@ export default function App() {
 
   // Manual Separation of Clube and Atleta handler
   const handleSeparateAtletas = () => {
-    const beforeStr = JSON.stringify(records);
-    const cleaned = normalizeRecordsClubeAtleta(records);
+    const current = recordsRef.current;
+    const beforeStr = JSON.stringify(current);
+    const cleaned = normalizeRecordsClubeAtleta(current);
     const afterStr = JSON.stringify(cleaned);
 
+    recordsRef.current = cleaned;
     setRecords(cleaned);
-    saveBatchRecordsToFirestore(cleaned).catch(err => console.warn('Firestore separate sync:', err));
+    saveBatchRecordsToFirestore(cleaned).catch((err) => {
+      console.warn('Firestore separate sync:', err);
+      showToast('Erro ao salvar organização na nuvem.', 'error');
+    });
     if (beforeStr !== afterStr) {
       showToast('✨ Atletas colados no clube foram organizados para a coluna Atleta!', 'success');
-      if (sheetSettings.spreadsheetId) {
-        handleSyncToSheets(cleaned).catch(e => console.warn('Sync notice:', e));
+      if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
+        handleSyncToSheets(cleaned).catch((e) => console.warn('Sync notice:', e));
       }
     } else {
       showToast('Todos os atletas já estão organizados na coluna de Atleta.', 'info');
@@ -590,9 +782,13 @@ export default function App() {
       });
     }
 
-    const updatedRecords = deduplicateRecords([...newRecordsCreated, ...records]);
+    const updatedRecords = deduplicateRecords([...newRecordsCreated, ...recordsRef.current]);
+    recordsRef.current = updatedRecords;
     setRecords(updatedRecords);
-    saveBatchRecordsToFirestore(updatedRecords).catch(err => console.warn('Firestore extract sync:', err));
+    saveBatchRecordsToFirestore(newRecordsCreated).catch((err) => {
+      console.warn('Firestore extract sync:', err);
+      showToast('Erro ao salvar novo contrato na nuvem.', 'error');
+    });
 
     const firstRec = newRecordsCreated[0];
 
@@ -657,26 +853,34 @@ export default function App() {
     }
 
     // Always feed into Google Sheets on every contract inclusion
-    handleSyncToSheets(updatedRecords).catch(e => console.warn('Sync Google Sheets notice:', e));
+    if (sheetSettingsRef.current.autoSyncOnUpload !== false) {
+      handleSyncToSheets(updatedRecords).catch((e) => console.warn('Sync Google Sheets notice:', e));
+    }
   };
 
   const handleUpdateRecord = (updatedRecord: CommissionRecord, propagate: boolean = true) => {
-    let updatedList = records.map(r => r.id === updatedRecord.id ? updatedRecord : r);
+    let updatedList = recordsRef.current.map((r) => (r.id === updatedRecord.id ? updatedRecord : r));
     if (propagate && updatedRecord.atleta && updatedRecord.atleta !== '-') {
       const { updatedRecords } = propagateAthleteInfoToAllRecords(updatedRecord, updatedList);
       updatedList = updatedRecords;
     }
+    recordsRef.current = updatedList;
     setRecords(updatedList);
-    saveRecordToFirestore(updatedRecord).catch(err => console.warn('Firestore single record update sync:', err));
-    saveBatchRecordsToFirestore(updatedList).catch(err => console.warn('Firestore update sync:', err));
+    saveRecordToFirestore(updatedRecord).catch((err) => {
+      console.warn('Firestore single record update sync:', err);
+      showToast('Erro ao salvar alteração na nuvem.', 'error');
+    });
+    if (propagate) {
+      saveBatchRecordsToFirestore(updatedList).catch((err) => console.warn('Firestore update sync:', err));
+    }
     showToast(`Comissão de ${updatedRecord.clienteNome || updatedRecord.clube || updatedRecord.atleta} atualizada.`);
-    if (sheetSettings.spreadsheetId) {
-      handleSyncToSheets(updatedList).catch(e => console.warn('Sync notice:', e));
+    if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
+      handleSyncToSheets(updatedList).catch((e) => console.warn('Sync notice:', e));
     }
   };
 
   const handleDeleteRecord = (id: string) => {
-    const target = records.find(r => r.id === id);
+    const target = recordsRef.current.find((r) => r.id === id);
     if (target) {
       setRecordToDelete(target);
     }
@@ -686,24 +890,29 @@ export default function App() {
     if (!recordToDelete) return;
     const targetId = recordToDelete.id;
     const targetName = recordToDelete.clienteNome || recordToDelete.clube || 'Comissão';
-    const updatedList = records.filter(r => r.id !== targetId);
+    const updatedList = recordsRef.current.filter((r) => r.id !== targetId);
+    recordsRef.current = updatedList;
     setRecords(updatedList);
-    deleteRecordFromFirestore(targetId).catch(err => console.warn('Firestore delete sync:', err));
+    deleteRecordFromFirestore(targetId).catch((err) => {
+      console.warn('Firestore delete sync:', err);
+      showToast('Erro ao excluir comissão da nuvem.', 'error');
+    });
     setRecordToDelete(null);
     setIsRecordModalOpen(false);
     showToast(`Comissão (${targetName}) excluída com sucesso!`, 'info');
-    if (sheetSettings.spreadsheetId) {
-      handleSyncToSheets(updatedList).catch(e => console.warn('Sync delete notice:', e));
+    if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
+      handleSyncToSheets(updatedList).catch((e) => console.warn('Sync delete notice:', e));
     }
   };
 
   const handleSaveRecordModal = (recordToSave: CommissionRecord, propagateToAllMonths: boolean = true) => {
-    const exists = records.some(r => r.id === recordToSave.id);
+    const current = recordsRef.current;
+    const exists = current.some((r) => r.id === recordToSave.id);
     let updatedList: CommissionRecord[];
     if (exists) {
-      updatedList = records.map(r => r.id === recordToSave.id ? recordToSave : r);
+      updatedList = current.map((r) => (r.id === recordToSave.id ? recordToSave : r));
     } else {
-      updatedList = [recordToSave, ...records];
+      updatedList = [recordToSave, ...current];
     }
 
     if (propagateToAllMonths && recordToSave.atleta && recordToSave.atleta !== '-') {
@@ -714,10 +923,14 @@ export default function App() {
       showToast(exists ? 'Registro atualizado na planilha.' : 'Novo registro adicionado à planilha.');
     }
 
+    recordsRef.current = updatedList;
     setRecords(updatedList);
-    saveBatchRecordsToFirestore(updatedList).catch(err => console.warn('Firestore modal save sync:', err));
-    if (sheetSettings.spreadsheetId) {
-      handleSyncToSheets(updatedList).catch(e => console.warn('Sync modal notice:', e));
+    saveBatchRecordsToFirestore(updatedList).catch((err) => {
+      console.warn('Firestore modal save sync:', err);
+      showToast('Erro ao salvar registro na nuvem.', 'error');
+    });
+    if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
+      handleSyncToSheets(updatedList).catch((e) => console.warn('Sync modal notice:', e));
     }
   };
 
@@ -775,12 +988,16 @@ export default function App() {
       };
     });
 
-    const updatedList = deduplicateRecords([...newDuplicatedRecords, ...records]);
+    const updatedList = deduplicateRecords([...newDuplicatedRecords, ...recordsRef.current]);
+    recordsRef.current = updatedList;
     setRecords(updatedList);
-    saveBatchRecordsToFirestore(newDuplicatedRecords).catch(err => console.warn('Firestore duplicate batch sync:', err));
+    saveBatchRecordsToFirestore(newDuplicatedRecords).catch((err) => {
+      console.warn('Firestore duplicate batch sync:', err);
+      showToast('Erro ao salvar comissões duplicadas na nuvem.', 'error');
+    });
 
-    if (sheetSettings.spreadsheetId) {
-      handleSyncToSheets(updatedList).catch(e => console.warn('Sync duplicate batch notice:', e));
+    if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
+      handleSyncToSheets(updatedList).catch((e) => console.warn('Sync duplicate batch notice:', e));
     }
 
     showToast(`✨ ${newDuplicatedRecords.length} comissão(ões) duplicada(s) com sucesso para ${options.newTipoContrato}!`, 'success');
@@ -811,6 +1028,8 @@ export default function App() {
         onOpenSheetsModal={() => setIsSheetsModalOpen(true)}
         onOpenNotifications={() => setIsNotificationsOpen(true)}
         unreadCount={unreadNotifCount}
+        cloudStatus={cloudStatus}
+        onForceCloudSync={handleForceCloudSync}
       />
 
       {/* Main Container */}
@@ -896,7 +1115,7 @@ export default function App() {
           <SyncView
             records={records}
             sheetSettings={sheetSettings}
-            onSaveSettings={setSheetSettings}
+            onSaveSettings={handleUpdateSheetSettings}
             onSyncToSheets={handleSyncToSheets}
             onImportFromSheets={handleImportFromSheets}
             isSyncing={isSheetsSyncing}
@@ -925,7 +1144,7 @@ export default function App() {
         isOpen={isEmailModalOpen}
         onClose={() => setIsEmailModalOpen(false)}
         emailSettings={emailSettings}
-        onUpdateSettings={setEmailSettings}
+        onUpdateSettings={handleUpdateEmailSettings}
         records={records}
       />
 
@@ -934,7 +1153,7 @@ export default function App() {
         onClose={() => setIsSheetsModalOpen(false)}
         records={records}
         sheetSettings={sheetSettings}
-        onSaveSettings={setSheetSettings}
+        onSaveSettings={handleUpdateSheetSettings}
         onSyncToSheets={handleSyncToSheets}
         onImportFromSheets={handleImportFromSheets}
         isSyncing={isSheetsSyncing}

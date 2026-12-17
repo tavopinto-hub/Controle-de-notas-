@@ -10,19 +10,53 @@
         "clienteNome": { "type": "string" },
         "clube": { "type": "string" },
         "atleta": { "type": "string" },
+        "tipoContrato": { "type": "string" },
+        "clienteCnpjCpf": { "type": "string" },
+        "servicoDescricao": { "type": "string" },
+        "valorBaseContrato": { "type": "number" },
+        "percentualComissao": { "type": "number" },
         "valorComissao": { "type": "number" },
         "dataVencimentoNF": { "type": "string" },
+        "dataContrato": { "type": "string" },
         "statusNF": { "type": "string" },
+        "dataEmissaoNF": { "type": "string" },
+        "numeroNF": { "type": "string" },
         "statusPagamento": { "type": "string" },
-        "pagoOuNao": { "type": "string" }
+        "pagoOuNao": { "type": "string" },
+        "dataPagamento": { "type": "string" },
+        "observacoes": { "type": "string" },
+        "criadoEm": { "type": "string" },
+        "pdfNomeArquivo": { "type": "string" },
+        "captadores": { "type": "array", "items": { "type": "string" } },
+        "agentes": { "type": "array", "items": { "type": "string" } },
+        "parcelaAtual": { "type": "number" },
+        "totalParcelas": { "type": "number" }
       },
       "required": ["id", "clienteNome"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Shared Google Sheets and Email settings synchronized across devices",
+      "type": "object",
+      "properties": {
+        "spreadsheetId": { "type": "string" },
+        "spreadsheetUrl": { "type": "string" },
+        "sheetName": { "type": "string" },
+        "autoSyncOnUpload": { "type": "boolean" },
+        "webAppUrl": { "type": "string" },
+        "lastSyncedAt": { "type": "string" },
+        "isConnected": { "type": "boolean" }
+      }
     }
   },
   "firestore": {
     "/commission_records/{recordId}": {
       "schema": "CommissionRecord",
       "description": "Collection of commission records synchronized in real-time across iPhone, iPad, and all devices"
+    },
+    "/app_settings/{settingId}": {
+      "schema": "AppSettings",
+      "description": "Shared configuration documents (sheets, email, seed status) synchronized across devices"
     }
   }
 }
