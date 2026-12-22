@@ -25,11 +25,14 @@ import { normalizeRecordsClubeAtleta, cleanClubeAndAtleta, propagateAthleteInfoT
 import {
   fetchSheetRecordsDirectly,
   fetchSheetMatrixViaOAuth,
-  syncRecordsToSheetsViaOAuth,
+  upsertRecordsToSheetsViaOAuth,
+  deleteRecordFromSheetsViaOAuth,
   fetchSheetMatrixViaWebApp,
-  syncRecordsToSheetsViaWebApp,
+  upsertRecordsToSheetsViaWebApp,
+  deleteRecordFromSheetsViaWebApp,
   parseSheetMatrixToRecords,
-  mergeSheetRecordsWithAppRecords
+  mergeSheetRecordsWithAppRecords,
+  UpsertSyncResult
 } from './utils/sheetsClient';
 import {
   subscribeToRecords,
@@ -136,6 +139,19 @@ export const deduplicateRecords = (recordsList: CommissionRecord[]): CommissionR
   }
 
   return result;
+};
+
+// Return ONLY records that are new or had any field changed compared to previous list
+const getChangedRecords = (prevList: CommissionRecord[], nextList: CommissionRecord[]): CommissionRecord[] => {
+  const prevById = new Map(prevList.map((r) => [r.id, r]));
+  const changed: CommissionRecord[] = [];
+  for (const rec of nextList) {
+    const prev = prevById.get(rec.id);
+    if (!prev || JSON.stringify(prev) !== JSON.stringify(rec)) {
+      changed.push(rec);
+    }
+  }
+  return changed;
 };
 
 export default function App() {
@@ -320,7 +336,8 @@ export default function App() {
   const hasRunInitialSheetSyncRef = useRef(false);
   const lastSheetWriteAtRef = useRef(0);
   const sheetSyncEpochRef = useRef(0);
-  const pendingSheetPushRef = useRef(false);
+  const pendingSheetRecordsQueueRef = useRef<Map<string, CommissionRecord>>(new Map());
+  const pendingSheetDeletesQueueRef = useRef<Map<string, CommissionRecord>>(new Map());
   const recentlyDeletedIdsRef = useRef<Set<string>>(new Set());
   const flushSheetPushRef = useRef<(() => void) | null>(null);
 
@@ -558,9 +575,8 @@ export default function App() {
     } finally {
       isSheetsSyncingRef.current = false;
       setIsSheetsSyncing(false);
-      // Immediately flush any queued App -> Sheet write that arrived during this read!
-      if (pendingSheetPushRef.current && flushSheetPushRef.current) {
-        pendingSheetPushRef.current = false;
+      // Immediately flush any queued incremental App -> Sheet write or delete that arrived during this read!
+      if ((pendingSheetRecordsQueueRef.current.size > 0 || pendingSheetDeletesQueueRef.current.size > 0) && flushSheetPushRef.current) {
         window.setTimeout(() => flushSheetPushRef.current?.(), 50);
       }
     }
@@ -681,7 +697,10 @@ export default function App() {
     const canAutoPull = () => {
       const s = sheetSettingsRef.current;
       const recentlyWrote = Date.now() - lastSheetWriteAtRef.current < 5000;
-      const hasPendingWrite = pendingSheetPushRef.current || recentlyDeletedIdsRef.current.size > 0;
+      const hasPendingWrite =
+        pendingSheetRecordsQueueRef.current.size > 0 ||
+        pendingSheetDeletesQueueRef.current.size > 0 ||
+        recentlyDeletedIdsRef.current.size > 0;
       return !recentlyWrote && !hasPendingWrite && firestoreReadyRef.current && Boolean(s.spreadsheetId || s.webAppUrl);
     };
 
@@ -706,39 +725,50 @@ export default function App() {
     };
   }, [handleImportFromSheets]);
 
-  // Google Sheets Push handler (App -> Google Sheets) with write queueing
+  // Incremental Google Sheets Push handler (App -> Google Sheets): NEVER wipes the sheet or duplicates rows
   const handleSyncToSheets = useCallback(async (
     targetRecords?: CommissionRecord[],
     isUserInitiated: boolean = false,
     settingsOverride?: GoogleSheetSettings
-  ): Promise<boolean> => {
-    if (isSheetsSyncingRef.current) {
-      // Never drop local edits while a background pull or previous push is in flight!
-      pendingSheetPushRef.current = true;
-      sheetSyncEpochRef.current += 1;
-      return true;
+  ): Promise<{ ok: boolean; addedCount?: number; updatedCount?: number; skippedCount?: number; message?: string; error?: string }> => {
+    const recordsToSync = targetRecords ?? recordsRef.current;
+
+    if (recordsToSync.length === 0) {
+      return { ok: true, addedCount: 0, updatedCount: 0, skippedCount: 0, message: 'Nenhum registro novo para enviar.' };
     }
+
+    if (isSheetsSyncingRef.current) {
+      // Queue ONLY the specific changed records so nothing is dropped and the full DB is never dumped!
+      recordsToSync.forEach((rec) => {
+        if (rec?.id) {
+          pendingSheetDeletesQueueRef.current.delete(rec.id);
+          pendingSheetRecordsQueueRef.current.set(rec.id, rec);
+        }
+      });
+      sheetSyncEpochRef.current += 1;
+      return { ok: true, message: 'Alteração na fila de envio incremental.' };
+    }
+
     isSheetsSyncingRef.current = true;
     setIsSheetsSyncing(true);
 
     try {
       const activeSettings = settingsOverride || sheetSettingsRef.current;
-      const recordsToSync = targetRecords || recordsRef.current;
       const activeToken = activeSettings.accessToken || getCachedAccessToken();
-      let syncedOk = false;
+      let upsertRes: UpsertSyncResult | null = null;
       let directErrMsg: string | undefined;
       let directAuthRequired = false;
 
-      // 1. Direct Browser OAuth API v4 (works natively on Vercel, AI Studio, and everywhere!)
+      // 1. Direct Browser OAuth API v4 incremental upsert (works on Vercel, AI Studio, PC, etc.)
       if (activeToken && activeSettings.spreadsheetId) {
-        const oauthRes = await syncRecordsToSheetsViaOAuth(
+        const oauthRes = await upsertRecordsToSheetsViaOAuth(
           activeSettings.spreadsheetId,
           activeSettings.sheetName,
           recordsToSync,
           activeToken
         );
         if (oauthRes.ok) {
-          syncedOk = true;
+          upsertRes = oauthRes;
         } else {
           if (oauthRes.authRequired) {
             clearCachedAccessToken();
@@ -748,15 +778,15 @@ export default function App() {
         }
       }
 
-      // 2. Direct Browser Apps Script WebApp (works natively on Vercel, iPhone, iPad, PC without popup!)
-      if (!syncedOk && activeSettings.webAppUrl) {
-        const webAppRes = await syncRecordsToSheetsViaWebApp(
+      // 2. Direct Browser Apps Script WebApp incremental upsert (works on Vercel, iPhone, iPad, PC without popup!)
+      if (!upsertRes && activeSettings.webAppUrl) {
+        const webAppRes = await upsertRecordsToSheetsViaWebApp(
           activeSettings.webAppUrl,
           activeSettings.sheetName,
           recordsToSync
         );
         if (webAppRes.ok) {
-          syncedOk = true;
+          upsertRes = webAppRes;
           directErrMsg = undefined;
           directAuthRequired = false;
         } else {
@@ -764,62 +794,36 @@ export default function App() {
         }
       }
 
-      // 3. Optional Express server fallback (if running inside AI Studio with backend proxy)
-      if (!syncedOk && !directAuthRequired && (activeToken || activeSettings.webAppUrl)) {
-        try {
-          const res = await fetch('/api/sheets/sync', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              spreadsheetId: activeSettings.spreadsheetId,
-              sheetName: activeSettings.sheetName,
-              webAppUrl: activeSettings.webAppUrl,
-              accessToken: activeToken,
-              records: recordsToSync
-            })
-          });
-          const data = await parseJsonSafely(res);
-          if (res.ok && data?.success) {
-            syncedOk = true;
-            directErrMsg = undefined;
-          } else if (data?.authRequired) {
-            clearCachedAccessToken();
-            directAuthRequired = true;
-            directErrMsg = data.error || data.message || directErrMsg;
-          } else if (data?.error || data?.message) {
-            directErrMsg = data.error || data.message;
-          }
-        } catch {
-          // Expected on static hosting like Vercel where /api/sheets/sync does not exist
-        }
-      }
-
-      if (!syncedOk) {
+      if (!upsertRes) {
         if (!activeToken && !activeSettings.webAppUrl) {
           directAuthRequired = true;
           directErrMsg = 'Conecte sua conta Google ou configure a URL do Apps Script para gravar automaticamente na planilha.';
         }
-        const errMsg = directErrMsg || 'Falha ao gravar na planilha do Google Sheets.';
+        const errMsg = directErrMsg || 'Falha ao gravar alterações incrementais na planilha.';
         if (directAuthRequired) {
           setNeedsSheetWriteAuth(true);
           setSheetWriteError(errMsg);
           showToast(
             isUserInitiated
               ? errMsg
-              : 'Salvo na nuvem. Conecte sua conta Google ou configure o Apps Script para gravar na planilha.',
+              : 'Salvo na nuvem. Conecte sua conta Google ou configure o Apps Script para enviar à planilha.',
             'info'
           );
-          return false;
+          return { ok: false, error: errMsg };
         }
         setSheetWriteError(errMsg);
         setNeedsSheetWriteAuth(false);
         showToast(errMsg, 'error');
-        return false;
+        return { ok: false, error: errMsg };
       }
 
+      const added = upsertRes.addedCount ?? 0;
+      const updated = upsertRes.updatedCount ?? 0;
+      const skipped = upsertRes.skippedCount ?? 0;
+      const syncedIds = new Set(recordsToSync.map((r) => r.id));
+
       lastSheetWriteAtRef.current = Date.now();
-      recentlyDeletedIdsRef.current.clear();
-      setPendingPasteIds([]);
+      setPendingPasteIds((prev) => prev.filter((id) => !syncedIds.has(id)));
       setNeedsSheetWriteAuth(false);
       setSheetWriteError(null);
       handleUpdateSheetSettings({
@@ -829,29 +833,126 @@ export default function App() {
         isConnected: true
       });
 
-      showToast(`Google Sheets atualizado (${recordsToSync.length} comissões)!`, 'success');
-      return true;
+      let summaryMsg: string;
+      if (added === 0 && updated === 0) {
+        summaryMsg = skipped > 0
+          ? `Planilha já atualizada (${skipped} linha(s) já existente(s), nenhuma duplicada).`
+          : 'Planilha já está atualizada.';
+      } else {
+        const parts: string[] = [];
+        if (added > 0) parts.push(`+${added} nova(s)`);
+        if (updated > 0) parts.push(`${updated} atualizada(s)`);
+        if (skipped > 0) parts.push(`${skipped} já existente(s)`);
+        summaryMsg = `Planilha atualizada: ${parts.join(', ')}.`;
+      }
+
+      showToast(summaryMsg, added === 0 && updated === 0 ? 'info' : 'success');
+      return {
+        ok: true,
+        addedCount: added,
+        updatedCount: updated,
+        skippedCount: skipped,
+        message: summaryMsg
+      };
     } catch (err: any) {
       const msg = err?.message || 'Verifique a conexão na aba Sincronização.';
       console.error('Erro ao sincronizar com Google Sheets:', err);
       setSheetWriteError(msg);
       showToast(`Erro ao alimentar Google Sheets: ${msg}`, 'error');
-      return false;
+      return { ok: false, error: msg };
     } finally {
       isSheetsSyncingRef.current = false;
       setIsSheetsSyncing(false);
-      if (pendingSheetPushRef.current) {
-        pendingSheetPushRef.current = false;
+      if (pendingSheetRecordsQueueRef.current.size > 0 || pendingSheetDeletesQueueRef.current.size > 0) {
         window.setTimeout(() => flushSheetPushRef.current?.(), 100);
       }
     }
   }, [handleUpdateSheetSettings, showToast]);
 
+  // Incremental single-row delete handler (removes ONLY that 1 row from Google Sheets)
+  const handleDeleteFromSheets = useCallback(async (recordToRemove: CommissionRecord): Promise<boolean> => {
+    if (!hasSheetWriteCredentials()) return false;
+
+    if (isSheetsSyncingRef.current) {
+      pendingSheetRecordsQueueRef.current.delete(recordToRemove.id);
+      pendingSheetDeletesQueueRef.current.set(recordToRemove.id, recordToRemove);
+      sheetSyncEpochRef.current += 1;
+      return true;
+    }
+
+    isSheetsSyncingRef.current = true;
+    setIsSheetsSyncing(true);
+    try {
+      const activeSettings = sheetSettingsRef.current;
+      const activeToken = activeSettings.accessToken || getCachedAccessToken();
+      let delRes: UpsertSyncResult | null = null;
+
+      if (activeToken && activeSettings.spreadsheetId) {
+        const oauthDel = await deleteRecordFromSheetsViaOAuth(
+          activeSettings.spreadsheetId,
+          activeSettings.sheetName,
+          recordToRemove,
+          activeToken
+        );
+        if (oauthDel.ok) {
+          delRes = oauthDel;
+        } else if (oauthDel.authRequired) {
+          clearCachedAccessToken();
+          setNeedsSheetWriteAuth(true);
+          setSheetWriteError(oauthDel.error || 'Sessão Google expirada.');
+        }
+      }
+
+      if (!delRes && activeSettings.webAppUrl) {
+        const webDel = await deleteRecordFromSheetsViaWebApp(
+          activeSettings.webAppUrl,
+          activeSettings.sheetName,
+          recordToRemove
+        );
+        if (webDel.ok) {
+          delRes = webDel;
+        } else if (webDel.error) {
+          setSheetWriteError(webDel.error);
+        }
+      }
+
+      if (delRes?.ok) {
+        lastSheetWriteAtRef.current = Date.now();
+        recentlyDeletedIdsRef.current.delete(recordToRemove.id);
+        setSheetWriteError(null);
+        return true;
+      }
+      return false;
+    } catch (err) {
+      console.warn('Erro ao excluir linha única no Google Sheets:', err);
+      return false;
+    } finally {
+      isSheetsSyncingRef.current = false;
+      setIsSheetsSyncing(false);
+      if (pendingSheetRecordsQueueRef.current.size > 0 || pendingSheetDeletesQueueRef.current.size > 0) {
+        window.setTimeout(() => flushSheetPushRef.current?.(), 100);
+      }
+    }
+  }, [hasSheetWriteCredentials]);
+
   useEffect(() => {
     flushSheetPushRef.current = () => {
-      handleSyncToSheets(recordsRef.current).catch(() => {});
+      if (pendingSheetDeletesQueueRef.current.size > 0) {
+        const firstEntry = pendingSheetDeletesQueueRef.current.entries().next().value;
+        if (firstEntry) {
+          const [delId, delRec] = firstEntry;
+          pendingSheetDeletesQueueRef.current.delete(delId);
+          handleDeleteFromSheets(delRec).catch(() => {});
+          return;
+        }
+      }
+      if (pendingSheetRecordsQueueRef.current.size > 0) {
+        const queued = Array.from(pendingSheetRecordsQueueRef.current.values());
+        pendingSheetRecordsQueueRef.current.clear();
+        handleSyncToSheets(queued).catch(() => {});
+      }
     };
-  }, [handleSyncToSheets]);
+  }, [handleSyncToSheets, handleDeleteFromSheets]);
 
   // Trigger Google Sign-In synchronously inside the click gesture (before any await fetch)
   // to prevent browsers/Safari/iframes from blocking the popup or invalidating the request.
@@ -912,10 +1013,7 @@ export default function App() {
     }
 
     if (removedCount > 0) {
-      showToast(`Removidas ${removedCount} parcela(s) duplicada(s) com sucesso!`, 'success');
-      if (sheetSettingsRef.current.spreadsheetId) {
-        handleSyncToSheets(cleaned).catch((e) => console.warn('Sync notice:', e));
-      }
+      showToast(`Removidas ${removedCount} parcela(s) duplicada(s) no aplicativo!`, 'success');
     } else {
       showToast('Nenhuma parcela duplicada encontrada na planilha.', 'info');
     }
@@ -930,14 +1028,15 @@ export default function App() {
 
     recordsRef.current = cleaned;
     setRecords(cleaned);
-    saveBatchRecordsToFirestore(cleaned).catch((err) => {
-      console.warn('Firestore separate sync:', err);
-      showToast('Erro ao salvar organização na nuvem.', 'error');
-    });
     if (beforeStr !== afterStr) {
+      const changed = getChangedRecords(current, cleaned);
+      saveBatchRecordsToFirestore(changed).catch((err) => {
+        console.warn('Firestore separate sync:', err);
+        showToast('Erro ao salvar organização na nuvem.', 'error');
+      });
       showToast('✨ Atletas colados no clube foram organizados para a coluna Atleta!', 'success');
-      if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
-        handleSyncToSheets(cleaned).catch((e) => console.warn('Sync notice:', e));
+      if (changed.length > 0 && hasSheetWriteCredentials()) {
+        handleSyncToSheets(changed).catch((e) => console.warn('Sync notice:', e));
       }
     } else {
       showToast('Todos os atletas já estão organizados na coluna de Atleta.', 'info');
@@ -1094,33 +1193,40 @@ export default function App() {
     // Track only this newly extracted batch so user can copy/paste or download just these rows
     addRecordsToPendingPaste(newRecordsCreated.map((r) => r.id));
 
-    // Only auto-push to Google Sheets when write credentials are configured
+    // Only auto-push the NEWLY extracted rows (never the entire database!)
     sheetSyncEpochRef.current += 1;
     if (sheetSettingsRef.current.autoSyncOnUpload !== false && hasSheetWriteCredentials()) {
-      handleSyncToSheets(updatedRecords).catch((e) => console.warn('Sync Google Sheets notice:', e));
+      handleSyncToSheets(newRecordsCreated).catch((e) => console.warn('Sync Google Sheets notice:', e));
     }
   };
 
   const handleUpdateRecord = (updatedRecord: CommissionRecord, propagate: boolean = true) => {
-    let updatedList = recordsRef.current.map((r) => (r.id === updatedRecord.id ? updatedRecord : r));
+    const previousList = recordsRef.current;
+    let updatedList = previousList.map((r) => (r.id === updatedRecord.id ? updatedRecord : r));
     if (propagate && updatedRecord.atleta && updatedRecord.atleta !== '-') {
       const { updatedRecords } = propagateAthleteInfoToAllRecords(updatedRecord, updatedList);
       updatedList = updatedRecords;
     }
+    const changedRecords = getChangedRecords(previousList, updatedList);
+    if (changedRecords.length === 0) {
+      changedRecords.push(updatedRecord);
+    }
+
     recordsRef.current = updatedList;
     setRecords(updatedList);
-    saveRecordToFirestore(updatedRecord).catch((err) => {
-      console.warn('Firestore single record update sync:', err);
-      showToast('Erro ao salvar alteração na nuvem.', 'error');
-    });
-    if (propagate) {
-      saveBatchRecordsToFirestore(updatedList).catch((err) => console.warn('Firestore update sync:', err));
+    if (changedRecords.length === 1) {
+      saveRecordToFirestore(changedRecords[0]).catch((err) => {
+        console.warn('Firestore single record update sync:', err);
+        showToast('Erro ao salvar alteração na nuvem.', 'error');
+      });
+    } else {
+      saveBatchRecordsToFirestore(changedRecords).catch((err) => console.warn('Firestore update sync:', err));
     }
-    addRecordsToPendingPaste([updatedRecord.id]);
+    addRecordsToPendingPaste(changedRecords.map((r) => r.id));
     showToast(`Comissão de ${updatedRecord.clienteNome || updatedRecord.clube || updatedRecord.atleta} atualizada.`);
     sheetSyncEpochRef.current += 1;
     if (hasSheetWriteCredentials()) {
-      handleSyncToSheets(updatedList).catch((e) => console.warn('Sync notice:', e));
+      handleSyncToSheets(changedRecords).catch((e) => console.warn('Sync notice:', e));
     }
   };
 
@@ -1133,8 +1239,9 @@ export default function App() {
 
   const executeDeleteRecord = () => {
     if (!recordToDelete) return;
-    const targetId = recordToDelete.id;
-    const targetName = recordToDelete.clienteNome || recordToDelete.clube || 'Comissão';
+    const deletedRecord = recordToDelete;
+    const targetId = deletedRecord.id;
+    const targetName = deletedRecord.clienteNome || deletedRecord.clube || 'Comissão';
     sheetSyncEpochRef.current += 1;
     recentlyDeletedIdsRef.current.add(targetId);
     const updatedList = recordsRef.current.filter((r) => r.id !== targetId);
@@ -1149,7 +1256,7 @@ export default function App() {
     setIsRecordModalOpen(false);
     showToast(`Comissão (${targetName}) excluída com sucesso!`, 'info');
     if (hasSheetWriteCredentials()) {
-      handleSyncToSheets(updatedList).catch((e) => console.warn('Sync delete notice:', e));
+      handleDeleteFromSheets(deletedRecord).catch((e) => console.warn('Sync delete notice:', e));
     }
   };
 
@@ -1171,16 +1278,19 @@ export default function App() {
       showToast(exists ? 'Registro atualizado na planilha.' : 'Novo registro adicionado à planilha.');
     }
 
+    const changedRecords = getChangedRecords(current, updatedList);
+    const recordsToPush = changedRecords.length > 0 ? changedRecords : [recordToSave];
+
     recordsRef.current = updatedList;
     setRecords(updatedList);
-    saveBatchRecordsToFirestore(updatedList).catch((err) => {
+    saveBatchRecordsToFirestore(recordsToPush).catch((err) => {
       console.warn('Firestore modal save sync:', err);
       showToast('Erro ao salvar registro na nuvem.', 'error');
     });
-    addRecordsToPendingPaste([recordToSave.id]);
+    addRecordsToPendingPaste(recordsToPush.map((r) => r.id));
     sheetSyncEpochRef.current += 1;
     if (hasSheetWriteCredentials()) {
-      handleSyncToSheets(updatedList).catch((e) => console.warn('Sync modal notice:', e));
+      handleSyncToSheets(recordsToPush).catch((e) => console.warn('Sync modal notice:', e));
     }
   };
 
@@ -1205,6 +1315,9 @@ export default function App() {
       updatedList = updatedRecords;
     }
 
+    const changedRecords = getChangedRecords(current, updatedList);
+    const recordsToPush = changedRecords.length > 0 ? changedRecords : recordsToSave;
+
     const sortedDates = recordsToSave
       .map((r) => r.dataVencimentoNF)
       .filter(Boolean)
@@ -1221,14 +1334,14 @@ export default function App() {
 
     recordsRef.current = updatedList;
     setRecords(updatedList);
-    saveBatchRecordsToFirestore(updatedList).catch((err) => {
+    saveBatchRecordsToFirestore(recordsToPush).catch((err) => {
       console.warn('Firestore batch modal save sync:', err);
       showToast('Erro ao salvar parcelas na nuvem.', 'error');
     });
     addRecordsToPendingPaste(recordsToSave.map((r) => r.id));
     sheetSyncEpochRef.current += 1;
     if (hasSheetWriteCredentials()) {
-      handleSyncToSheets(updatedList).catch((e) => console.warn('Sync batch modal notice:', e));
+      handleSyncToSheets(recordsToPush).catch((e) => console.warn('Sync batch modal notice:', e));
     }
 
     showToast(
@@ -1302,7 +1415,7 @@ export default function App() {
     addRecordsToPendingPaste(newDuplicatedRecords.map((r) => r.id));
     sheetSyncEpochRef.current += 1;
     if (hasSheetWriteCredentials()) {
-      handleSyncToSheets(updatedList).catch((e) => console.warn('Sync duplicate batch notice:', e));
+      handleSyncToSheets(newDuplicatedRecords).catch((e) => console.warn('Sync duplicate batch notice:', e));
     }
 
     showToast(`✨ ${newDuplicatedRecords.length} comissão(ões) duplicada(s) com sucesso para ${options.newTipoContrato}!`, 'success');

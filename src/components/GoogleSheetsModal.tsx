@@ -31,13 +31,22 @@ interface ImportSheetsResult {
   message?: string;
 }
 
+interface SyncSheetsResult {
+  ok: boolean;
+  addedCount?: number;
+  updatedCount?: number;
+  skippedCount?: number;
+  message?: string;
+  error?: string;
+}
+
 interface GoogleSheetsModalProps {
   isOpen: boolean;
   onClose: () => void;
   records: CommissionRecord[];
   sheetSettings: GoogleSheetSettings;
   onSaveSettings: (settings: GoogleSheetSettings) => void;
-  onSyncToSheets: (recordsToSync?: CommissionRecord[], isUserInitiated?: boolean, settingsOverride?: GoogleSheetSettings) => Promise<boolean>;
+  onSyncToSheets: (recordsToSync?: CommissionRecord[], isUserInitiated?: boolean, settingsOverride?: GoogleSheetSettings) => Promise<SyncSheetsResult>;
   onImportFromSheets: (options?: { silent?: boolean; settingsOverride?: GoogleSheetSettings }) => Promise<ImportSheetsResult>;
   isSyncing: boolean;
   sheetWriteError?: string | null;
@@ -172,18 +181,18 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
       });
 
       const importRes = await onImportFromSheets({ silent: true, settingsOverride: newSettings });
-      const syncOk = await onSyncToSheets(undefined, true, newSettings);
-      if (syncOk) {
+      const syncRes = await onSyncToSheets(undefined, true, newSettings);
+      if (syncRes.ok) {
         setStatusMsg({
           type: 'success',
           text: importRes.ok
-            ? `Conta Google conectada (${user.email || 'ativa'}) e sincronização 2 vias concluída.`
-            : `Conta Google conectada e planilha atualizada (${records.length} linhas).`
+            ? `Conta Google conectada (${user.email || 'ativa'}). ${syncRes.message || 'Sincronização incremental concluída.'}`
+            : `Conta Google conectada. ${syncRes.message || 'Sincronização incremental concluída.'}`
         });
       } else {
         setStatusMsg({
           type: 'error',
-          text: sheetWriteError || importRes.error || 'Conta autorizada, mas não foi possível gravar na planilha.'
+          text: syncRes.error || sheetWriteError || importRes.error || 'Conta autorizada, mas não foi possível gravar na planilha.'
         });
       }
     } catch (err: any) {
@@ -251,16 +260,16 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
       setStatusMsg(null);
       const updated = buildUpdatedSettings();
       onSaveSettings(updated);
-      const ok = await onSyncToSheets(undefined, true, updated);
-      if (ok) {
+      const syncRes = await onSyncToSheets(undefined, true, updated);
+      if (syncRes.ok) {
         setStatusMsg({
           type: 'success',
-          text: `Sincronização concluída no Google Sheets (${records.length} linhas gravadas).`,
+          text: syncRes.message || 'Confronto incremental concluído no Google Sheets (sem duplicidade).',
         });
       } else {
         setStatusMsg({
           type: 'error',
-          text: sheetWriteError || 'Não foi possível gravar na planilha. Verifique se o Apps Script foi implantado como "Qualquer pessoa" ou entre com sua conta Google.',
+          text: syncRes.error || sheetWriteError || 'Não foi possível gravar na planilha. Verifique se o Apps Script foi implantado como "Qualquer pessoa" ou entre com sua conta Google.',
         });
       }
     } catch (err: any) {
@@ -443,18 +452,18 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
               <label className="text-xs font-medium text-zinc-700">
                 URL do Apps Script 2 vias (recomendado para iPhone e iPad)
               </label>
-              <button
+                <button
                 type="button"
                 onClick={() => {
                   navigator.clipboard.writeText(APPS_SCRIPT_TWO_WAY_CODE);
                   setStatusMsg({
                     type: 'success',
-                    text: 'Código copiado. Cole em Extensões > Apps Script na planilha e clique em Implantar > Nova implantação.'
+                    text: 'Código v3.0 (incremental, sem duplicidade) copiado! Cole em Extensões > Apps Script na planilha e clique em Implantar > Nova implantação.'
                   });
                 }}
                 className="text-xs font-medium text-zinc-600 hover:text-zinc-900 underline underline-offset-2 cursor-pointer"
               >
-                Copiar código Apps Script
+                Copiar código Apps Script v3.0
               </button>
             </div>
 
@@ -477,8 +486,8 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
             </div>
 
             <ol className="text-[11px] text-zinc-500 list-decimal list-inside space-y-0.5 leading-relaxed">
-              <li>Na planilha, abra <strong className="text-zinc-700 font-medium">Extensões &gt; Apps Script</strong> e cole o código copiado.</li>
-              <li>Clique em <strong className="text-zinc-700 font-medium">Implantar &gt; Nova implantação &gt; App da Web</strong>.</li>
+              <li>Na planilha, abra <strong className="text-zinc-700 font-medium">Extensões &gt; Apps Script</strong> e cole o código v3.0 copiado.</li>
+              <li>Clique em <strong className="text-zinc-700 font-medium">Implantar &gt; Nova implantação &gt; App da Web</strong> (obrigatório ao atualizar de versão antiga).</li>
               <li>Executar como: <strong className="text-zinc-700 font-medium">Eu</strong> · Acesso: <strong className="text-zinc-700 font-medium">Qualquer pessoa</strong>.</li>
               <li>Cole a URL gerada acima e salve.</li>
             </ol>
@@ -539,15 +548,15 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
             </span>
           </label>
 
-          {/* Overwrite Confirmation */}
+          {/* Incremental Sync Confirmation */}
           {showOverwriteConfirm && (
-            <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-3">
-              <div className="flex items-center gap-2 text-amber-900">
-                <AlertTriangle className="w-4 h-4 flex-shrink-0" />
-                <span className="font-semibold text-xs">Confirmar atualização da planilha?</span>
+            <div className="p-4 bg-zinc-50 border border-zinc-200 rounded-xl space-y-3">
+              <div className="flex items-center gap-2 text-zinc-900">
+                <AlertTriangle className="w-4 h-4 flex-shrink-0 text-zinc-600" />
+                <span className="font-semibold text-xs">Confrontar e enviar novidades?</span>
               </div>
-              <p className="text-xs text-amber-800 leading-relaxed">
-                A aba <strong>"{sheetName || 'Página1'}"</strong> será atualizada com os <strong>{records.length}</strong> registros atuais do aplicativo.
+              <p className="text-xs text-zinc-600 leading-relaxed">
+                O app compara com a aba <strong>"{sheetName || 'Página1'}"</strong>: envia <strong>somente linhas novas</strong> no final e atualiza apenas as que mudaram, sem apagar nem duplicar o restante.
               </p>
               <div className="flex items-center justify-end gap-2">
                 <button
@@ -562,7 +571,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
                   onClick={executeConfirmedSync}
                   className="px-3.5 h-8 bg-zinc-900 text-white rounded-lg text-xs font-medium hover:bg-zinc-800 cursor-pointer"
                 >
-                  Confirmar envio ({records.length})
+                  Confrontar e enviar
                 </button>
               </div>
             </div>
@@ -577,7 +586,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
               className="inline-flex items-center justify-center gap-2 h-10 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium transition disabled:opacity-50 cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span>{isSyncing ? 'Sincronizando...' : 'Enviar App → Planilha'}</span>
+              <span>{isSyncing ? 'Confrontando...' : 'Enviar novidades → Planilha'}</span>
             </button>
 
             <button

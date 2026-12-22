@@ -202,7 +202,7 @@ export const APPS_SCRIPT_TWO_WAY_CODE = `function doGet(e) {
       return ContentService.createTextOutput(JSON.stringify({
         status: "success",
         action: "read",
-        version: "2.0",
+        version: "3.0",
         sheetName: sheet.getName(),
         rowCount: Math.max(0, lastRow - 1),
         rows: values
@@ -211,8 +211,8 @@ export const APPS_SCRIPT_TWO_WAY_CODE = `function doGet(e) {
 
     return ContentService.createTextOutput(JSON.stringify({
       status: "success",
-      version: "2.0",
-      message: "Integração MMB Sports 2-Vias Ativa!",
+      version: "3.0",
+      message: "Integração MMB Sports 2-Vias Incremental Ativa!",
       sheetName: sheet.getName()
     })).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
@@ -221,6 +221,55 @@ export const APPS_SCRIPT_TWO_WAY_CODE = `function doGet(e) {
       message: err.toString()
     })).setMimeType(ContentService.MimeType.JSON);
   }
+}
+
+function normalizeText_(s) {
+  return String(s || "").toLowerCase()
+    .normalize("NFD").replace(/[\\u0300-\\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "").trim();
+}
+
+function parseValCents_(v) {
+  if (typeof v === "number" && !isNaN(v)) return Math.round(v * 100);
+  var s = String(v || "").replace(/R\\$|US\\$|BRL|\\s/gi, "").replace(/[^0-9,.-]/g, "");
+  if (!s) return 0;
+  if (s.indexOf(",") !== -1 && s.indexOf(".") !== -1) {
+    s = s.lastIndexOf(",") > s.lastIndexOf(".") ? s.replace(/\\./g, "").replace(",", ".") : s.replace(/,/g, "");
+  } else if (s.indexOf(",") !== -1) {
+    s = s.replace(",", ".");
+  } else if (/^-?\\d{1,3}(\\.\\d{3})+$/.test(s)) {
+    s = s.replace(/\\./g, "");
+  }
+  var n = parseFloat(s);
+  return isNaN(n) ? 0 : Math.round(n * 100);
+}
+
+function parseMonthKey_(v) {
+  var s = String(v || "").trim();
+  var br = s.match(/^(\\d{1,2})\\/(\\d{1,2})\\/(\\d{2,4})$/);
+  if (br) {
+    var y = br[3].length === 2 ? "20" + br[3] : br[3];
+    var m = br[2].length === 1 ? "0" + br[2] : br[2];
+    return y + "-" + m;
+  }
+  var iso = s.match(/^(\\d{4})-(\\d{2})/);
+  return iso ? iso[1] + "-" + iso[2] : "";
+}
+
+function parseParcKey_(v) {
+  var m = String(v || "").match(/(\\d+)\\s*(?:de|\\/)\\s*(\\d+)/i);
+  return m ? (parseInt(m[1], 10) + "/" + parseInt(m[2], 10)) : "1/1";
+}
+
+function buildStrictFp_(r) {
+  return parseMonthKey_(r[0]) + "|" + parseValCents_(r[1]) + "|" +
+    normalizeText_(r[2]) + "|" + normalizeText_(r[3]) + "|" +
+    parseParcKey_(r[6]) + "|" + normalizeText_(r[4]);
+}
+
+function buildNaturalFp_(r) {
+  return parseMonthKey_(r[0]) + "|" + normalizeText_(r[2]) + "|" +
+    normalizeText_(r[3]) + "|" + parseParcKey_(r[6]);
 }
 
 function doPost(e) {
@@ -240,17 +289,13 @@ function doPost(e) {
     var sheet = (data.sheetName && ss.getSheetByName(data.sheetName)) ? ss.getSheetByName(data.sheetName) : ss.getSheets()[0];
 
     var headers = data.headers || ["DATA","VALOR MMB","Clube","Atleta","Tipo de contrato","NF","Parcelas","Pagamento","PAGO OU NÃO","Data do contrato","OBS","ID_APP"];
-    var rows = Array.isArray(data.rows) ? data.rows : [];
     var numCols = headers.length;
 
-    // Ensure header row (preserves user's existing column titles, only fills column L = ID_APP if blank)
+    // Ensure header row without touching existing titles
     if (sheet.getLastRow() === 0) {
       sheet.getRange(1, 1, 1, numCols).setValues([headers]);
-    } else {
-      var headerCellL = sheet.getRange(1, 12).getValue();
-      if (!headerCellL) {
-        sheet.getRange(1, 12).setValue("ID_APP");
-      }
+    } else if (!sheet.getRange(1, 12).getValue()) {
+      sheet.getRange(1, 12).setValue("ID_APP");
     }
 
     var normalizeRow = function(r) {
@@ -261,43 +306,161 @@ function doPost(e) {
       return rowCopy;
     };
 
-    if (data.action === "append" && rows.length > 0) {
-      var startRow = sheet.getLastRow() + 1;
-      var appendRows = rows.map(normalizeRow);
-      sheet.getRange(startRow, 1, appendRows.length, numCols).setValues(appendRows);
-      SpreadsheetApp.flush();
+    var action = data.action || "upsert";
+
+    // DELETE single row by ID_APP or unique strict fingerprint
+    if (action === "delete") {
+      var delId = String(data.id || "").trim();
+      var delLastRow = sheet.getLastRow();
+      if (delLastRow <= 1) {
+        return ContentService.createTextOutput(JSON.stringify({ status: "success", action: "delete", deleted: 0 })).setMimeType(ContentService.MimeType.JSON);
+      }
+      var delValues = sheet.getRange(2, 1, delLastRow - 1, Math.max(sheet.getLastColumn(), 12)).getDisplayValues();
+      var delFp = data.row ? buildStrictFp_(data.row) : "";
+      var foundIdx = -1;
+      for (var d = 0; d < delValues.length; d++) {
+        if (delId && String(delValues[d][11] || "").trim() === delId) {
+          foundIdx = d;
+          break;
+        }
+      }
+      if (foundIdx === -1 && delFp) {
+        var matches = [];
+        for (var d2 = 0; d2 < delValues.length; d2++) {
+          if (buildStrictFp_(delValues[d2]) === delFp) matches.push(d2);
+        }
+        if (matches.length === 1) foundIdx = matches[0];
+      }
+      if (foundIdx !== -1) {
+        sheet.deleteRow(foundIdx + 2);
+        SpreadsheetApp.flush();
+        return ContentService.createTextOutput(JSON.stringify({ status: "success", action: "delete", deleted: 1, sheetName: sheet.getName() })).setMimeType(ContentService.MimeType.JSON);
+      }
+      return ContentService.createTextOutput(JSON.stringify({ status: "success", action: "delete", deleted: 0, sheetName: sheet.getName() })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    var rows = Array.isArray(data.rows) ? data.rows : [];
+    if (rows.length === 0) {
       return ContentService.createTextOutput(JSON.stringify({
         status: "success",
-        action: "append",
-        count: appendRows.length,
+        action: action,
+        added: 0,
+        updated: 0,
+        skipped: 0,
         sheetName: sheet.getName()
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
-    // Protect against accidental empty payload wiping existing data
-    if (rows.length === 0 && !data.allowEmpty) {
+    // APPEND only new rows
+    if (action === "append") {
+      var startRow = sheet.getLastRow() + 1;
+      var appendOnly = rows.map(normalizeRow);
+      sheet.getRange(startRow, 1, appendOnly.length, numCols).setValues(appendOnly);
+      SpreadsheetApp.flush();
       return ContentService.createTextOutput(JSON.stringify({
-        status: "error",
-        message: "Lista vazia recebida — planilha mantida intacta por segurança."
+        status: "success",
+        action: "append",
+        added: appendOnly.length,
+        updated: 0,
+        skipped: 0,
+        sheetName: sheet.getName()
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
-    var lastRow = sheet.getLastRow();
-    if (lastRow > 1) {
-      sheet.getRange(2, 1, lastRow - 1, Math.max(sheet.getLastColumn(), numCols)).clearContent();
+    // INCREMENTAL UPSERT (default): NEVER wipes the sheet!
+    var curLastRow = sheet.getLastRow();
+    var existing = curLastRow > 1
+      ? sheet.getRange(2, 1, curLastRow - 1, Math.max(sheet.getLastColumn(), 12)).getDisplayValues()
+      : [];
+
+    var usedRows = {};
+    var added = 0;
+    var updated = 0;
+    var skipped = 0;
+    var toAppend = [];
+
+    for (var i = 0; i < rows.length; i++) {
+      var incoming = normalizeRow(rows[i]);
+      var incId = String(incoming[11] || "").trim();
+      var incStrict = buildStrictFp_(incoming);
+      var incNat = buildNaturalFp_(incoming);
+
+      var matchIdx = -1;
+      for (var j = 0; j < existing.length; j++) {
+        if (usedRows[j]) continue;
+        if (incId && String(existing[j][11] || "").trim() === incId) { matchIdx = j; break; }
+      }
+      if (matchIdx === -1) {
+        for (var j2 = 0; j2 < existing.length; j2++) {
+          if (usedRows[j2]) continue;
+          if (buildStrictFp_(existing[j2]) === incStrict) { matchIdx = j2; break; }
+        }
+      }
+      if (matchIdx === -1) {
+        var natMatches = [];
+        for (var j3 = 0; j3 < existing.length; j3++) {
+          if (usedRows[j3]) continue;
+          if (buildNaturalFp_(existing[j3]) === incNat) natMatches.push(j3);
+        }
+        if (natMatches.length === 1) matchIdx = natMatches[0];
+      }
+
+      if (matchIdx !== -1) {
+        usedRows[matchIdx] = true;
+        var ex = existing[matchIdx];
+        var isColILink = /^(https?:\\/\\/|www\\.|drive\\.google\\.|docs\\.google\\.)/i.test(String(ex[8] || "").trim());
+        var normOpt = function(val, defs) {
+          var k = normalizeText_(val);
+          return (!k || defs.indexOf(k) !== -1) ? "" : k;
+        };
+        var exVal = parseValCents_(ex[1]);
+        var incVal = parseValCents_(incoming[1]);
+        var valDiff = (exVal !== incVal) && !(exVal > 0 && incVal === 0);
+        var nfDiff = normOpt(ex[5], ["naoemitida", "pendente", "semnf"]) !== normOpt(incoming[5], ["naoemitida", "pendente", "semnf"]);
+        var pagDiff = normOpt(ex[7], ["pendente", "aguardando", "naopago"]) !== normOpt(incoming[7], ["pendente", "aguardando", "naopago"]);
+        var colIDiff = !isColILink && (normOpt(ex[8], ["nao", "naopago", "pendente"]) !== normOpt(incoming[8], ["nao", "naopago", "pendente"]));
+        var contentSame = !valDiff &&
+          parseMonthKey_(ex[0]) === parseMonthKey_(incoming[0]) &&
+          normalizeText_(ex[2]) === normalizeText_(incoming[2]) &&
+          normalizeText_(ex[3]) === normalizeText_(incoming[3]) &&
+          normalizeText_(ex[4]) === normalizeText_(incoming[4]) &&
+          parseParcKey_(ex[6]) === parseParcKey_(incoming[6]) &&
+          !nfDiff && !pagDiff && !colIDiff &&
+          String(ex[10] || "").trim() === String(incoming[10] || "").trim();
+
+        if (contentSame) {
+          if (!String(ex[11] || "").trim() && incId) {
+            sheet.getRange(matchIdx + 2, 12).setValue(incId);
+          }
+          skipped++;
+        } else {
+          if (exVal > 0 && incVal === 0) incoming[1] = ex[1];
+          if (isColILink) incoming[8] = ex[8];
+          var updRange = sheet.getRange(matchIdx + 2, 1, 1, numCols);
+          sheet.getRange(matchIdx + 2, 7).setNumberFormat("@");
+          updRange.setValues([incoming]);
+          updated++;
+        }
+      } else {
+        toAppend.push(incoming);
+      }
     }
 
-    if (rows.length > 0) {
-      var normalizedRows = rows.map(normalizeRow);
-      sheet.getRange(2, 1, normalizedRows.length, numCols).setValues(normalizedRows);
+    if (toAppend.length > 0) {
+      var appendStart = sheet.getLastRow() + 1;
+      sheet.getRange(appendStart, 7, toAppend.length, 1).setNumberFormat("@");
+      sheet.getRange(appendStart, 1, toAppend.length, numCols).setValues(toAppend);
+      added = toAppend.length;
     }
 
     SpreadsheetApp.flush();
 
     return ContentService.createTextOutput(JSON.stringify({
       status: "success",
-      action: "sync",
-      count: rows.length,
+      action: "upsert",
+      added: added,
+      updated: updated,
+      skipped: skipped,
       sheetName: sheet.getName()
     })).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {

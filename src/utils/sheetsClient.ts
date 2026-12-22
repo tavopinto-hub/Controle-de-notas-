@@ -471,18 +471,173 @@ const escapeSheetRangeName = (sheetName: string): string => {
   return `'${escaped}'`;
 };
 
-async function resolveSheetTitleViaOAuth(
+export interface UpsertSyncResult {
+  ok: boolean;
+  sheetName?: string;
+  addedCount?: number;
+  updatedCount?: number;
+  skippedCount?: number;
+  deletedCount?: number;
+  updatedRows?: number;
+  authRequired?: boolean;
+  error?: string;
+}
+
+const buildRowFingerprints = (row: {
+  dataVencimento: string;
+  valorCents: number;
+  clube: string;
+  atleta: string;
+  parcela: string;
+  tipo: string;
+  id: string;
+}) => {
+  const month = (row.dataVencimento || '').slice(0, 7);
+  const fullDate = (row.dataVencimento || '').slice(0, 10);
+  const club = cleanTextKey(row.clube);
+  const ath = cleanTextKey(row.atleta);
+  const tipo = cleanTextKey(row.tipo);
+  return {
+    strict: `${month}|${row.valorCents}|${club}|${ath}|${row.parcela}|${tipo}`,
+    loose: `${fullDate}|${row.valorCents}|${club}|${ath}|${row.parcela}`,
+    natural: `${month}|${club}|${ath}|${row.parcela}`
+  };
+};
+
+const extractRowMeta = (rawRow: any[], rowIndex1Based: number) => {
+  const dataVenc = parsePtBrDate(String(rawRow[0] ?? ''));
+  const valor = parsePtBrNumber(rawRow[1]);
+  const valorCents = Math.round(valor * 100);
+  const clube = String(rawRow[2] ?? '').trim();
+  const atleta = String(rawRow[3] ?? '').trim();
+  const tipo = String(rawRow[4] ?? '').trim();
+  const nf = String(rawRow[5] ?? '').trim();
+  const parcRaw = String(rawRow[6] ?? '').trim();
+  let parcelaAtual = 1;
+  let totalParcelas = 1;
+  const m = parcRaw.match(/(\d+)\s*(?:de|\/)\s*(\d+)/i);
+  if (m) {
+    parcelaAtual = parseInt(m[1], 10);
+    totalParcelas = parseInt(m[2], 10);
+  }
+  const parcela = `${parcelaAtual}/${totalParcelas}`;
+  const pagamento = String(rawRow[7] ?? '').trim();
+  const pagoOuNao = String(rawRow[8] ?? '').trim();
+  const dataContrato = parsePtBrDate(String(rawRow[9] ?? ''));
+  const obs = String(rawRow[10] ?? '').trim();
+  const id = String(rawRow[11] ?? '').trim();
+
+  const fps = buildRowFingerprints({ dataVencimento: dataVenc, valorCents, clube, atleta, parcela, tipo, id });
+
+  return {
+    rowIndex: rowIndex1Based,
+    dataVenc,
+    valorCents,
+    clube,
+    atleta,
+    tipo,
+    nf,
+    parcela,
+    pagamento,
+    pagoOuNao,
+    dataContrato,
+    obs,
+    id,
+    ...fps
+  };
+};
+
+const extractRecordMeta = (rec: CommissionRecord) => {
+  const dataVenc = (rec.dataVencimentoNF || '').slice(0, 10);
+  const valorCents = Math.round((Number(rec.valorComissao) || 0) * 100);
+  const clube = (rec.clube || rec.clienteNome || '-').trim();
+  const atleta = (rec.atleta || '-').trim();
+  const tipo = (rec.tipoContrato || rec.servicoDescricao || 'Intermediação').trim();
+  const nf = buildNfDisplay(rec).trim();
+  const parcela = `${rec.parcelaAtual || 1}/${rec.totalParcelas || 1}`;
+  const pagamento = rec.dataPagamento
+    ? formatIsoToBr(rec.dataPagamento)
+    : (rec.statusPagamento === 'Pago' ? 'Pago' : 'Pendente');
+  const pagoOuNao = (rec.pagoOuNao || (rec.statusPagamento === 'Pago' ? 'SIM (PAGO)' : 'NÃO')).trim();
+  const dataContrato = (rec.dataContrato || rec.criadoEm?.split('T')[0] || '').slice(0, 10);
+  const obs = (rec.observacoes || '').replace(/[\r\n\t]/g, ' ').trim();
+  const id = rec.id;
+
+  const fps = buildRowFingerprints({ dataVencimento: dataVenc, valorCents, clube, atleta, parcela, tipo, id });
+
+  return {
+    dataVenc,
+    valorCents,
+    clube,
+    atleta,
+    tipo,
+    nf,
+    parcela,
+    pagamento,
+    pagoOuNao,
+    dataContrato,
+    obs,
+    id,
+    ...fps
+  };
+};
+
+const isLinkValue = (v: string): boolean => /^(https?:\/\/|www\.|drive\.google\.|docs\.google\.)/i.test((v || '').trim());
+
+const normalizeStatusDefault = (raw: string, defaults: string[]): string => {
+  const key = cleanTextKey(raw);
+  if (!key || defaults.includes(key)) return '';
+  return key;
+};
+
+const hasRowContentDiff = (
+  sheetRow: ReturnType<typeof extractRowMeta>,
+  recMeta: ReturnType<typeof extractRecordMeta>
+): boolean => {
+  if (sheetRow.valorCents !== recMeta.valorCents) {
+    // Never treat a missing/0 app value as overwriting a positive sheet value
+    if (!(sheetRow.valorCents > 0 && recMeta.valorCents === 0)) return true;
+  }
+  if (sheetRow.dataVenc !== recMeta.dataVenc) return true;
+  if (cleanTextKey(sheetRow.clube) !== cleanTextKey(recMeta.clube)) return true;
+  if (cleanTextKey(sheetRow.atleta) !== cleanTextKey(recMeta.atleta)) return true;
+  if (cleanTextKey(sheetRow.tipo) !== cleanTextKey(recMeta.tipo)) return true;
+  if (
+    normalizeStatusDefault(sheetRow.nf, ['naoemitida', 'pendente', 'semnf']) !==
+    normalizeStatusDefault(recMeta.nf, ['naoemitida', 'pendente', 'semnf'])
+  ) {
+    return true;
+  }
+  if (sheetRow.parcela !== recMeta.parcela) return true;
+  if (
+    normalizeStatusDefault(sheetRow.pagamento, ['pendente', 'aguardando', 'naopago']) !==
+    normalizeStatusDefault(recMeta.pagamento, ['pendente', 'aguardando', 'naopago'])
+  ) {
+    return true;
+  }
+  // Never overwrite a CBF contract PDF link in column I with a status label
+  if (!isLinkValue(sheetRow.pagoOuNao)) {
+    if (
+      normalizeStatusDefault(sheetRow.pagoOuNao, ['nao', 'naopago', 'pendente']) !==
+      normalizeStatusDefault(recMeta.pagoOuNao, ['nao', 'naopago', 'pendente'])
+    ) {
+      return true;
+    }
+  }
+  if (recMeta.dataContrato && sheetRow.dataContrato !== recMeta.dataContrato) return true;
+  if (sheetRow.obs !== recMeta.obs) return true;
+  return false;
+};
+
+async function getSheetMetaViaOAuth(
   spreadsheetId: string,
   preferredName: string | undefined,
   accessToken: string
-): Promise<{ title: string; authRequired?: boolean; error?: string }> {
+): Promise<{ title: string; sheetId?: number; authRequired?: boolean; error?: string }> {
   const metaRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties.title`,
-    {
-      headers: { Authorization: `Bearer ${accessToken}` }
-    }
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties(sheetId,title)`,
+    { headers: { Authorization: `Bearer ${accessToken}` } }
   );
-
   if (metaRes.status === 401) {
     return {
       title: preferredName || 'Página1',
@@ -493,7 +648,6 @@ async function resolveSheetTitleViaOAuth(
   if (metaRes.status === 403) {
     return {
       title: preferredName || 'Página1',
-      authRequired: false,
       error: 'Sua conta Google não tem permissão para acessar esta planilha. Verifique o compartilhamento.'
     };
   }
@@ -504,24 +658,18 @@ async function resolveSheetTitleViaOAuth(
       error: `Erro ao abrir metadados da planilha (HTTP ${metaRes.status})${errText ? `: ${errText.slice(0, 120)}` : ''}`
     };
   }
-
   const metaJson = await metaRes.json();
-  const titles: string[] = (metaJson?.sheets || [])
-    .map((s: any) => s?.properties?.title)
-    .filter((t: any): t is string => typeof t === 'string' && t.length > 0);
-
-  if (titles.length === 0) {
-    return { title: preferredName || 'Página1' };
-  }
-
+  const sheets: Array<{ title: string; sheetId: number }> = (metaJson?.sheets || [])
+    .map((s: any) => ({ title: s?.properties?.title, sheetId: s?.properties?.sheetId }))
+    .filter((s: any) => typeof s.title === 'string' && s.title.length > 0);
+  if (!sheets.length) return { title: preferredName || 'Página1' };
   if (preferredName) {
-    const exact = titles.find((t) => t === preferredName);
-    if (exact) return { title: exact };
-    const caseInsensitive = titles.find((t) => t.toLowerCase() === preferredName.toLowerCase());
-    if (caseInsensitive) return { title: caseInsensitive };
+    const exact = sheets.find((s) => s.title === preferredName);
+    if (exact) return exact;
+    const ci = sheets.find((s) => s.title.toLowerCase() === preferredName.toLowerCase());
+    if (ci) return ci;
   }
-
-  return { title: titles[0] };
+  return sheets[0];
 }
 
 export async function fetchSheetMatrixViaOAuth(
@@ -530,171 +678,341 @@ export async function fetchSheetMatrixViaOAuth(
   accessToken: string
 ): Promise<{ ok: boolean; rows?: any[][]; sheetName?: string; authRequired?: boolean; error?: string }> {
   try {
-    const resolved = await resolveSheetTitleViaOAuth(spreadsheetId, sheetName, accessToken);
+    const resolved = await getSheetMetaViaOAuth(spreadsheetId, sheetName, accessToken);
     if (resolved.error) {
       return { ok: false, authRequired: resolved.authRequired, error: resolved.error };
     }
-
     const range = `${escapeSheetRangeName(resolved.title)}!A:L`;
     const res = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}?valueRenderOption=FORMATTED_VALUE`,
-      {
-        headers: { Authorization: `Bearer ${accessToken}` }
-      }
+      { headers: { Authorization: `Bearer ${accessToken}` } }
     );
-
     if (res.status === 401) {
-      return {
-        ok: false,
-        authRequired: true,
-        error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.'
-      };
+      return { ok: false, authRequired: true, error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.' };
     }
     if (!res.ok) {
       const errJson = await res.json().catch(() => null);
-      return {
-        ok: false,
-        error: errJson?.error?.message || `Erro ao ler a planilha via Google API (HTTP ${res.status}).`
-      };
+      return { ok: false, error: errJson?.error?.message || `Erro ao ler a planilha (HTTP ${res.status}).` };
     }
-
     const data = await res.json();
-    return {
-      ok: true,
-      rows: Array.isArray(data?.values) ? data.values : [],
-      sheetName: resolved.title
-    };
+    const rows: any[][] = Array.isArray(data?.values) ? data.values : [];
+    return { ok: true, rows, sheetName: resolved.title };
   } catch (err: any) {
-    return { ok: false, error: err?.message || 'Erro de rede ao ler Google Sheets.' };
+    return { ok: false, error: err?.message || 'Erro de rede ao ler planilha via Google API.' };
   }
 }
 
-export async function syncRecordsToSheetsViaOAuth(
+/**
+ * TRUE INCREMENTAL 2-WAY UPSERT (OAuth API v4):
+ * - NEVER clears or overwrites the whole spreadsheet!
+ * - Reads live rows (A:L), matches each target record against existing rows
+ *   (ID_APP -> strict fingerprint -> loose fingerprint -> unique natural key).
+ * - Existing matching row with changes  -> updates ONLY that single row in place.
+ * - Existing matching row with NO change -> SKIPS (0 writes, 0 duplicates).
+ * - Brand-new record NOT in sheet        -> APPENDS ONLY that row at the bottom.
+ */
+export async function upsertRecordsToSheetsViaOAuth(
   spreadsheetId: string,
   sheetName: string | undefined,
-  records: CommissionRecord[],
-  accessToken: string
-): Promise<{ ok: boolean; sheetName?: string; updatedRows?: number; authRequired?: boolean; error?: string }> {
+  recordsToUpsert: CommissionRecord[],
+  accessToken: string,
+  options?: { allowOverwriteExisting?: boolean }
+): Promise<UpsertSyncResult> {
   try {
-    if (!records.length) {
-      return {
-        ok: false,
-        error: 'Lista vazia — planilha mantida intacta por segurança.'
-      };
+    if (!recordsToUpsert.length) {
+      return { ok: true, addedCount: 0, updatedCount: 0, skippedCount: 0, updatedRows: 0 };
     }
 
-    const resolved = await resolveSheetTitleViaOAuth(spreadsheetId, sheetName, accessToken);
+    const allowOverwriteExisting = options?.allowOverwriteExisting ?? true;
+    const resolved = await getSheetMetaViaOAuth(spreadsheetId, sheetName, accessToken);
     if (resolved.error) {
       return { ok: false, authRequired: resolved.authRequired, error: resolved.error };
     }
 
     const tabPrefix = escapeSheetRangeName(resolved.title);
 
-    // 1. Preserve user's existing header row (A1:L1); only fill L1 = "ID_APP" if blank
-    const headerRange = `${tabPrefix}!A1:L1`;
-    const headRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(headerRange)}`,
+    // 1. Read current live sheet (A:L)
+    const readRange = `${tabPrefix}!A:L`;
+    const readRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(readRange)}?valueRenderOption=FORMATTED_VALUE`,
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
-    if (headRes.status === 401) {
-      return {
-        ok: false,
-        authRequired: true,
-        error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.'
-      };
+    if (readRes.status === 401) {
+      return { ok: false, authRequired: true, error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.' };
     }
-    const headJson = headRes.ok ? await headRes.json().catch(() => null) : null;
-    const existingHeaders: any[] = headJson?.values?.[0] || [];
+    if (!readRes.ok) {
+      const errJson = await readRes.json().catch(() => null);
+      return { ok: false, error: errJson?.error?.message || `Erro ao ler planilha atual antes de gravar (HTTP ${readRes.status}).` };
+    }
 
-    if (existingHeaders.length === 0) {
+    const readData = await readRes.json();
+    const rawMatrix: any[][] = Array.isArray(readData?.values) ? readData.values : [];
+
+    // 2. Preserve Row 1 header; create if empty, fill L1="ID_APP" if blank
+    let startDataRowIdx = 0; // 0-based index into rawMatrix
+    if (rawMatrix.length === 0) {
       await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(headerRange)}?valueInputOption=USER_ENTERED`,
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${tabPrefix}!A1:L1`)}?valueInputOption=USER_ENTERED`,
         {
           method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json'
-          },
+          headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ values: [SHEETS_HEADERS_WITH_ID] })
         }
       );
-    } else if (!String(existingHeaders[11] || '').trim()) {
-      const colLRange = `${tabPrefix}!L1`;
-      await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(colLRange)}?valueInputOption=USER_ENTERED`,
+      startDataRowIdx = 1;
+    } else {
+      const headerRow = rawMatrix[0] || [];
+      const headerStr = headerRow.map((c) => String(c || '').toUpperCase()).join(' ');
+      if (headerStr.includes('VALOR MMB') || headerStr.includes('CLUBE') || headerStr.includes('ATLETA') || headerStr.includes('DATA')) {
+        startDataRowIdx = 1;
+        if (!String(headerRow[11] || '').trim()) {
+          await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${tabPrefix}!L1`)}?valueInputOption=USER_ENTERED`,
+            {
+              method: 'PUT',
+              headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ values: [['ID_APP']] })
+            }
+          );
+        }
+      }
+    }
+
+    // 3. Index all live sheet rows
+    const liveRows: ReturnType<typeof extractRowMeta>[] = [];
+    const sheetNaturalCount = new Map<string, number>();
+    for (let i = startDataRowIdx; i < rawMatrix.length; i++) {
+      const row = rawMatrix[i] || [];
+      const meta = extractRowMeta(row, i + 1); // 1-based sheet row number
+      if (!meta.clube && !meta.atleta && meta.valorCents === 0 && !meta.dataVenc) continue;
+      liveRows.push(meta);
+      sheetNaturalCount.set(meta.natural, (sheetNaturalCount.get(meta.natural) || 0) + 1);
+    }
+
+    const incomingNaturalCount = new Map<string, number>();
+    const incomingMetas = recordsToUpsert.map((rec) => {
+      const m = extractRecordMeta(rec);
+      incomingNaturalCount.set(m.natural, (incomingNaturalCount.get(m.natural) || 0) + 1);
+      return { rec, meta: m };
+    });
+
+    const usedSheetRowNums = new Set<number>();
+    const updateData: Array<{ range: string; values: (string | number)[][] }> = [];
+    const appendRows: (string | number)[][] = [];
+    const idBackfillData: Array<{ range: string; values: string[][] }> = [];
+    let skippedCount = 0;
+
+    const findMatch = (meta: ReturnType<typeof extractRecordMeta>) => {
+      // 1. Exact ID_APP match
+      const byId = liveRows.find((sr) => sr.id && sr.id === meta.id && !usedSheetRowNums.has(sr.rowIndex));
+      if (byId) return byId;
+      // 2. Strict fingerprint (month + value + clube + atleta + parcela + tipo)
+      const byStrict = liveRows.find((sr) => sr.strict === meta.strict && !usedSheetRowNums.has(sr.rowIndex));
+      if (byStrict) return byStrict;
+      // 3. Loose fingerprint (exact date + value + clube + atleta + parcela)
+      const byLoose = liveRows.find((sr) => sr.loose === meta.loose && !usedSheetRowNums.has(sr.rowIndex));
+      if (byLoose) return byLoose;
+      // 4. Unambiguous 1-to-1 natural key (same month + clube + atleta + parcela)
+      if (sheetNaturalCount.get(meta.natural) === 1 && incomingNaturalCount.get(meta.natural) === 1) {
+        const byNat = liveRows.find((sr) => sr.natural === meta.natural && !usedSheetRowNums.has(sr.rowIndex));
+        if (byNat) return byNat;
+      }
+      return undefined;
+    };
+
+    for (const { rec, meta } of incomingMetas) {
+      const match = findMatch(meta);
+      if (match) {
+        usedSheetRowNums.add(match.rowIndex);
+        if (!allowOverwriteExisting) {
+          skippedCount++;
+          continue;
+        }
+        if (hasRowContentDiff(match, meta)) {
+          const rowValues = formatRecordForSheetsApi(rec, true);
+          // Never accidentally overwrite a positive sheet value with 0!
+          if (match.valorCents > 0 && meta.valorCents === 0) {
+            rowValues[1] = match.valorCents / 100;
+          }
+          // Never overwrite an existing contract PDF link in column I
+          if (isLinkValue(match.pagoOuNao)) {
+            rowValues[8] = match.pagoOuNao;
+          }
+          updateData.push({
+            range: `${tabPrefix}!A${match.rowIndex}:L${match.rowIndex}`,
+            values: [rowValues]
+          });
+        } else {
+          // Content is already identical: only backfill column L (ID_APP) if blank, never touching A:K!
+          if (!match.id) {
+            idBackfillData.push({
+              range: `${tabPrefix}!L${match.rowIndex}`,
+              values: [[rec.id]]
+            });
+          }
+          skippedCount++;
+        }
+      } else {
+        appendRows.push(formatRecordForSheetsApi(rec, true));
+      }
+    }
+
+    // 4. Apply targeted in-place row updates + silent ID_APP cell backfills via batchUpdate (chunks of 100)
+    const allBatchUpdates = [...updateData, ...idBackfillData];
+    if (allBatchUpdates.length > 0) {
+      const chunkSize = 100;
+      for (let i = 0; i < allBatchUpdates.length; i += chunkSize) {
+        const chunk = allBatchUpdates.slice(i, i + chunkSize);
+        const batchRes = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              valueInputOption: 'USER_ENTERED',
+              data: chunk
+            })
+          }
+        );
+        if (batchRes.status === 401) {
+          return { ok: false, authRequired: true, error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.' };
+        }
+        if (!batchRes.ok) {
+          const errJson = await batchRes.json().catch(() => null);
+          return { ok: false, error: errJson?.error?.message || `Erro ao atualizar linhas na planilha (HTTP ${batchRes.status}).` };
+        }
+      }
+    }
+
+    // 5. Append ONLY truly new rows at the bottom (never touches existing rows!)
+    if (appendRows.length > 0) {
+      const appendRange = `${tabPrefix}!A:L`;
+      const appendRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(appendRange)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
         {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({ values: [['ID_APP']] })
+          method: 'POST',
+          headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ values: appendRows })
         }
       );
-    }
-
-    // 2. Clear only data rows (A2:L) while keeping Row 1 headers untouched
-    const clearRange = `${tabPrefix}!A2:L`;
-    const clearRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(clearRange)}:clear`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({})
+      if (appendRes.status === 401) {
+        return { ok: false, authRequired: true, error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.' };
       }
-    );
-    if (clearRes.status === 401) {
-      return {
-        ok: false,
-        authRequired: true,
-        error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.'
-      };
-    }
-
-    // 3. Write all records starting at A2
-    const rows = records.map((r) => formatRecordForSheetsApi(r, true));
-    const writeRange = `${tabPrefix}!A2`;
-    const writeRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(writeRange)}?valueInputOption=USER_ENTERED`,
-      {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ values: rows })
+      if (!appendRes.ok) {
+        const errJson = await appendRes.json().catch(() => null);
+        return { ok: false, error: errJson?.error?.message || `Erro ao adicionar novas linhas na planilha (HTTP ${appendRes.status}).` };
       }
-    );
-
-    if (writeRes.status === 401) {
-      return {
-        ok: false,
-        authRequired: true,
-        error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.'
-      };
-    }
-    if (!writeRes.ok) {
-      const errJson = await writeRes.json().catch(() => null);
-      return {
-        ok: false,
-        error: errJson?.error?.message || `Erro ao gravar na planilha via Google API (HTTP ${writeRes.status}).`
-      };
     }
 
     return {
       ok: true,
       sheetName: resolved.title,
-      updatedRows: rows.length
+      addedCount: appendRows.length,
+      updatedCount: updateData.length,
+      skippedCount,
+      updatedRows: appendRows.length + updateData.length
     };
   } catch (err: any) {
     return {
       ok: false,
-      error: err?.message || 'Erro de rede ao gravar no Google Sheets.'
+      error: err?.message || 'Erro de rede ao sincronizar com o Google Sheets.'
     };
   }
+}
+
+/**
+ * Deletes ONLY ONE matching row from Google Sheets (never touches any other row!).
+ */
+export async function deleteRecordFromSheetsViaOAuth(
+  spreadsheetId: string,
+  sheetName: string | undefined,
+  record: CommissionRecord,
+  accessToken: string
+): Promise<UpsertSyncResult> {
+  try {
+    const resolved = await getSheetMetaViaOAuth(spreadsheetId, sheetName, accessToken);
+    if (resolved.error) {
+      return { ok: false, authRequired: resolved.authRequired, error: resolved.error };
+    }
+    if (resolved.sheetId === undefined) {
+      return { ok: false, error: 'Não foi possível localizar o ID da aba na planilha.' };
+    }
+
+    const tabPrefix = escapeSheetRangeName(resolved.title);
+    const readRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${tabPrefix}!A:L`)}?valueRenderOption=FORMATTED_VALUE`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (readRes.status === 401) {
+      return { ok: false, authRequired: true, error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.' };
+    }
+    if (!readRes.ok) {
+      return { ok: false, error: `Erro ao localizar linha para excluir (HTTP ${readRes.status}).` };
+    }
+    const readData = await readRes.json();
+    const rawMatrix: any[][] = Array.isArray(readData?.values) ? readData.values : [];
+    const targetMeta = extractRecordMeta(record);
+
+    let targetRowNum: number | null = null;
+    for (let i = 1; i < rawMatrix.length; i++) {
+      const sr = extractRowMeta(rawMatrix[i] || [], i + 1);
+      if (sr.id && sr.id === targetMeta.id) {
+        targetRowNum = sr.rowIndex;
+        break;
+      }
+    }
+    if (targetRowNum === null) {
+      const strictMatches = [];
+      for (let i = 1; i < rawMatrix.length; i++) {
+        const sr = extractRowMeta(rawMatrix[i] || [], i + 1);
+        if (sr.strict === targetMeta.strict) strictMatches.push(sr.rowIndex);
+      }
+      if (strictMatches.length === 1) targetRowNum = strictMatches[0];
+    }
+
+    if (targetRowNum === null) {
+      return { ok: true, sheetName: resolved.title, deletedCount: 0 };
+    }
+
+    const delRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          requests: [
+            {
+              deleteDimension: {
+                range: {
+                  sheetId: resolved.sheetId,
+                  dimension: 'ROWS',
+                  startIndex: targetRowNum - 1,
+                  endIndex: targetRowNum
+                }
+              }
+            }
+          ]
+        })
+      }
+    );
+    if (!delRes.ok) {
+      const errJson = await delRes.json().catch(() => null);
+      return { ok: false, error: errJson?.error?.message || `Erro ao excluir linha na planilha (HTTP ${delRes.status}).` };
+    }
+    return { ok: true, sheetName: resolved.title, deletedCount: 1 };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Erro de rede ao excluir linha no Google Sheets.' };
+  }
+}
+
+// Keep safe wrapper pointing to incremental upsert so full-sheet wipe never happens
+export async function syncRecordsToSheetsViaOAuth(
+  spreadsheetId: string,
+  sheetName: string | undefined,
+  records: CommissionRecord[],
+  accessToken: string
+): Promise<UpsertSyncResult> {
+  return upsertRecordsToSheetsViaOAuth(spreadsheetId, sheetName, records, accessToken);
 }
 
 export async function fetchSheetMatrixViaWebApp(
@@ -730,22 +1048,26 @@ export async function fetchSheetMatrixViaWebApp(
   }
 }
 
-export async function syncRecordsToSheetsViaWebApp(
+/**
+ * Incremental upsert via Apps Script WebApp (action: "upsert").
+ * Never clears the sheet and never duplicates existing rows.
+ */
+export async function upsertRecordsToSheetsViaWebApp(
   webAppUrl: string,
   sheetName: string | undefined,
-  records: CommissionRecord[]
-): Promise<{ ok: boolean; updatedRows?: number; sheetName?: string; error?: string }> {
+  recordsToUpsert: CommissionRecord[]
+): Promise<UpsertSyncResult> {
   try {
-    if (!records.length) {
-      return { ok: false, error: 'Lista vazia — planilha mantida intacta por segurança.' };
+    if (!recordsToUpsert.length) {
+      return { ok: true, addedCount: 0, updatedCount: 0, skippedCount: 0, updatedRows: 0 };
     }
-    const rows = records.map((r) => formatRecordForSheetsApi(r, false));
+    const rows = recordsToUpsert.map((r) => formatRecordForSheetsApi(r, false));
     const res = await fetch(webAppUrl.trim(), {
       method: 'POST',
       redirect: 'follow',
-      // text/plain prevents CORS preflight errors while Apps Script parses JSON cleanly
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({
+        action: 'upsert',
         sheetName: sheetName || 'Página1',
         headers: SHEETS_HEADERS_WITH_ID,
         rows
@@ -767,12 +1089,53 @@ export async function syncRecordsToSheetsViaWebApp(
     }
     return {
       ok: true,
-      updatedRows: parsed.count ?? rows.length,
+      addedCount: parsed.added ?? 0,
+      updatedCount: parsed.updated ?? 0,
+      skippedCount: parsed.skipped ?? 0,
+      updatedRows: (parsed.added ?? 0) + (parsed.updated ?? 0) || parsed.count || 0,
       sheetName: parsed.sheetName
     };
   } catch (err: any) {
     return { ok: false, error: err?.message || 'Falha ao gravar via Apps Script.' };
   }
+}
+
+export async function deleteRecordFromSheetsViaWebApp(
+  webAppUrl: string,
+  sheetName: string | undefined,
+  record: CommissionRecord
+): Promise<UpsertSyncResult> {
+  try {
+    const res = await fetch(webAppUrl.trim(), {
+      method: 'POST',
+      redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'delete',
+        sheetName: sheetName || 'Página1',
+        id: record.id,
+        row: formatRecordForSheetsApi(record, false)
+      })
+    });
+    const text = await res.text();
+    if (!res.ok) return { ok: false, error: `Apps Script retornou HTTP ${res.status}.` };
+    if (text.trim().startsWith('<')) {
+      return { ok: false, error: 'A URL do Apps Script pediu login Google. Reimplante como "Quem pode acessar: Qualquer pessoa".' };
+    }
+    const parsed = JSON.parse(text);
+    if (parsed.status === 'error') return { ok: false, error: parsed.message || 'Erro ao excluir no Apps Script.' };
+    return { ok: true, deletedCount: parsed.deleted ?? 0, sheetName: parsed.sheetName };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Falha ao excluir via Apps Script.' };
+  }
+}
+
+export async function syncRecordsToSheetsViaWebApp(
+  webAppUrl: string,
+  sheetName: string | undefined,
+  records: CommissionRecord[]
+): Promise<UpsertSyncResult> {
+  return upsertRecordsToSheetsViaWebApp(webAppUrl, sheetName, records);
 }
 
 export async function testWebAppDirectly(
@@ -800,4 +1163,5 @@ export async function testWebAppDirectly(
     message: `Conexão confirmada! Aba "${result.sheetName || 'ativa'}" (${rowCount} linhas).`
   };
 }
+
 

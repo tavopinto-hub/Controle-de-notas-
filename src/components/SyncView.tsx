@@ -32,11 +32,20 @@ interface ImportSheetsResult {
   message?: string;
 }
 
+interface SyncSheetsResult {
+  ok: boolean;
+  addedCount?: number;
+  updatedCount?: number;
+  skippedCount?: number;
+  message?: string;
+  error?: string;
+}
+
 interface SyncViewProps {
   records: CommissionRecord[];
   sheetSettings: GoogleSheetSettings;
   onSaveSettings: (settings: GoogleSheetSettings) => void;
-  onSyncToSheets: (recordsToSync?: CommissionRecord[], isUserInitiated?: boolean, settingsOverride?: GoogleSheetSettings) => Promise<boolean>;
+  onSyncToSheets: (recordsToSync?: CommissionRecord[], isUserInitiated?: boolean, settingsOverride?: GoogleSheetSettings) => Promise<SyncSheetsResult>;
   onImportFromSheets: (options?: { silent?: boolean; settingsOverride?: GoogleSheetSettings }) => Promise<ImportSheetsResult>;
   isSyncing: boolean;
   sheetWriteError?: string | null;
@@ -169,18 +178,18 @@ export const SyncView: React.FC<SyncViewProps> = ({
       });
 
       const importRes = await onImportFromSheets({ silent: true, settingsOverride: newSettings });
-      const syncOk = await onSyncToSheets(undefined, true, newSettings);
-      if (syncOk) {
+      const syncRes = await onSyncToSheets(undefined, true, newSettings);
+      if (syncRes.ok) {
         setStatusMsg({
           type: 'success',
           text: importRes.ok
-            ? `Conta Google conectada (${user.email || 'ativa'}) e sincronização 2 vias concluída.`
-            : `Conta Google conectada e planilha atualizada (${records.length} comissões).`
+            ? `Conta Google conectada (${user.email || 'ativa'}). ${syncRes.message || 'Sincronização incremental concluída.'}`
+            : `Conta Google conectada. ${syncRes.message || 'Sincronização incremental concluída.'}`
         });
       } else {
         setStatusMsg({
           type: 'error',
-          text: sheetWriteError || importRes.error || 'Conta autorizada, mas não foi possível gravar na planilha.'
+          text: syncRes.error || sheetWriteError || importRes.error || 'Conta autorizada, mas não foi possível gravar na planilha.'
         });
       }
     } catch (err: any) {
@@ -248,16 +257,16 @@ export const SyncView: React.FC<SyncViewProps> = ({
       setStatusMsg(null);
       const updated = buildUpdatedSettings();
       onSaveSettings(updated);
-      const ok = await onSyncToSheets(undefined, true, updated);
-      if (ok) {
+      const syncRes = await onSyncToSheets(undefined, true, updated);
+      if (syncRes.ok) {
         setStatusMsg({
           type: 'success',
-          text: `Sincronização concluída no Google Sheets (${records.length} comissões gravadas).`,
+          text: syncRes.message || 'Confronto incremental concluído no Google Sheets (sem duplicidade).',
         });
       } else {
         setStatusMsg({
           type: 'error',
-          text: sheetWriteError || 'Não foi possível gravar na planilha. Verifique se o Apps Script foi implantado como "Qualquer pessoa" ou entre com sua conta Google.',
+          text: syncRes.error || sheetWriteError || 'Não foi possível gravar na planilha. Verifique se o Apps Script foi implantado como "Qualquer pessoa" ou entre com sua conta Google.',
         });
       }
     } catch (err: any) {
@@ -393,7 +402,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
               className="inline-flex items-center justify-center gap-2 h-10 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium transition disabled:opacity-50 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-              <span>{isSyncing ? 'Sincronizando...' : 'Enviar App → Planilha'}</span>
+              <span>{isSyncing ? 'Confrontando...' : 'Enviar novidades → Planilha'}</span>
             </button>
 
             <button
@@ -448,12 +457,11 @@ export const SyncView: React.FC<SyncViewProps> = ({
         </div>
 
         {showOverwriteConfirm && (
-          <div className="mt-5 p-4 bg-amber-50 border border-amber-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 text-xs text-amber-900">
-              <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+          <div className="mt-5 p-4 bg-zinc-50 border border-zinc-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs text-zinc-700">
+              <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5 text-zinc-500" />
               <span>
-                Confirmar atualização da aba <strong>"{sheetName || 'Página1'}"</strong> com os{' '}
-                <strong>{records.length}</strong> registros atuais do aplicativo?
+                O app compara com a aba <strong>"{sheetName || 'Página1'}"</strong>: envia <strong>somente linhas novas</strong> no final e atualiza apenas as que mudaram, sem apagar nem duplicar o restante.
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -469,7 +477,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
                 onClick={executeConfirmedSync}
                 className="px-3.5 h-8 bg-zinc-900 text-white rounded-lg text-xs font-medium hover:bg-zinc-800 cursor-pointer"
               >
-                Confirmar ({records.length})
+                Confrontar e enviar
               </button>
             </div>
           </div>
@@ -548,12 +556,12 @@ export const SyncView: React.FC<SyncViewProps> = ({
                   navigator.clipboard.writeText(APPS_SCRIPT_TWO_WAY_CODE);
                   setStatusMsg({
                     type: 'success',
-                    text: 'Código copiado. Cole em Extensões > Apps Script na planilha e clique em Implantar > Nova implantação > App da Web (Qualquer pessoa).'
+                    text: 'Código v3.0 (incremental, sem duplicidade) copiado! Cole em Extensões > Apps Script na planilha e clique em Implantar > Nova implantação > App da Web (Qualquer pessoa).'
                   });
                 }}
                 className="text-xs font-medium text-zinc-600 hover:text-zinc-900 underline underline-offset-2 cursor-pointer"
               >
-                Copiar código
+                Copiar código v3.0
               </button>
             </div>
             <div className="flex gap-2">
@@ -574,7 +582,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
               </button>
             </div>
             <p className="text-[11px] text-zinc-500 leading-relaxed">
-              Sincroniza iPhone e iPad em tempo real sem depender de login por pop-up.
+              Sincroniza iPhone, iPad e PC enviando apenas novidades (sem duplicar). Ao atualizar de versão antiga, crie uma nova implantação.
             </p>
           </div>
 
