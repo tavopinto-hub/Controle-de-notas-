@@ -20,13 +20,25 @@ import {
   APPS_SCRIPT_TWO_WAY_CODE
 } from '../lib/exportUtils';
 
+interface ImportSheetsResult {
+  ok: boolean;
+  source?: string;
+  addedCount?: number;
+  updatedCount?: number;
+  authRequired?: boolean;
+  webAppWarning?: string;
+  error?: string;
+  message?: string;
+}
+
 interface SyncViewProps {
   records: CommissionRecord[];
   sheetSettings: GoogleSheetSettings;
   onSaveSettings: (settings: GoogleSheetSettings) => void;
   onSyncToSheets: (recordsToSync?: CommissionRecord[], isUserInitiated?: boolean, settingsOverride?: GoogleSheetSettings) => Promise<boolean>;
-  onImportFromSheets: (options?: { silent?: boolean; settingsOverride?: GoogleSheetSettings }) => Promise<void>;
+  onImportFromSheets: (options?: { silent?: boolean; settingsOverride?: GoogleSheetSettings }) => Promise<ImportSheetsResult>;
   isSyncing: boolean;
+  sheetWriteError?: string | null;
   onDeduplicateRecords: () => void;
   onSeparateAtletas: () => void;
 }
@@ -38,6 +50,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
   onSyncToSheets,
   onImportFromSheets,
   isSyncing,
+  sheetWriteError,
   onDeduplicateRecords,
   onSeparateAtletas,
 }) => {
@@ -47,6 +60,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
   const [autoSync, setAutoSync] = useState(sheetSettings.autoSyncOnUpload);
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
   const [isAuthorizing, setIsAuthorizing] = useState(false);
+  const [isTestingWebApp, setIsTestingWebApp] = useState(false);
   const [showOverwriteConfirm, setShowOverwriteConfirm] = useState(false);
 
   useEffect(() => {
@@ -61,16 +75,74 @@ export const SyncView: React.FC<SyncViewProps> = ({
     return match ? match[1] : sheetSettings.spreadsheetId;
   };
 
-  const buildUpdatedSettings = (extra?: Partial<GoogleSheetSettings>): GoogleSheetSettings => ({
-    ...sheetSettings,
-    spreadsheetUrl: sheetUrl.trim(),
-    spreadsheetId: extractSpreadsheetId(sheetUrl),
-    sheetName: sheetName.trim() || 'Página1',
-    webAppUrl: webAppUrl.trim(),
-    autoSyncOnUpload: autoSync,
-    isConnected: true,
-    ...extra
-  });
+  const buildUpdatedSettings = (extra?: Partial<GoogleSheetSettings>): GoogleSheetSettings => {
+    const trimmedWebApp = webAppUrl.trim();
+    const hasWriteAccess = Boolean(trimmedWebApp || extra?.accessToken || sheetSettings.accessToken);
+    return {
+      ...sheetSettings,
+      spreadsheetUrl: sheetUrl.trim(),
+      spreadsheetId: extractSpreadsheetId(sheetUrl),
+      sheetName: sheetName.trim() || 'Página1',
+      webAppUrl: trimmedWebApp,
+      autoSyncOnUpload: autoSync,
+      isConnected: hasWriteAccess,
+      ...extra
+    };
+  };
+
+  const testWebAppUrl = async (urlToTest: string): Promise<{ ok: boolean; text: string }> => {
+    try {
+      const res = await fetch('/api/sheets/test-webapp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ webAppUrl: urlToTest.trim() })
+      });
+      const raw = await res.text();
+      let data: any = null;
+      try {
+        data = raw ? JSON.parse(raw) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok || !data?.success) {
+        return {
+          ok: false,
+          text: data?.error || `Falha ao testar Apps Script (HTTP ${res.status}).`
+        };
+      }
+      return {
+        ok: true,
+        text: data.message || `Conexão confirmada! Aba "${data.sheetName || 'ativa'}" (${data.rowCount ?? 0} linhas).`
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        text: err?.message || 'Erro de rede ao testar a URL do Apps Script.'
+      };
+    }
+  };
+
+  const handleTestWebApp = async () => {
+    const trimmed = webAppUrl.trim();
+    if (!trimmed) {
+      setStatusMsg({
+        type: 'error',
+        text: 'Cole primeiro a URL do Apps Script terminando em /exec.'
+      });
+      return;
+    }
+    setIsTestingWebApp(true);
+    setStatusMsg(null);
+    try {
+      const result = await testWebAppUrl(trimmed);
+      setStatusMsg({
+        type: result.ok ? 'success' : 'error',
+        text: result.text
+      });
+    } finally {
+      setIsTestingWebApp(false);
+    }
+  };
 
   const handleGoogleConnect = async () => {
     setIsAuthorizing(true);
@@ -84,12 +156,25 @@ export const SyncView: React.FC<SyncViewProps> = ({
       onSaveSettings(newSettings);
 
       setStatusMsg({
-        type: 'success',
+        type: 'info',
         text: `Conta Google autorizada (${user.email || 'conectada'}). Sincronizando 2 vias...`
       });
 
-      await onImportFromSheets({ silent: true, settingsOverride: newSettings });
-      await onSyncToSheets(undefined, true, newSettings);
+      const importRes = await onImportFromSheets({ silent: true, settingsOverride: newSettings });
+      const syncOk = await onSyncToSheets(undefined, true, newSettings);
+      if (syncOk) {
+        setStatusMsg({
+          type: 'success',
+          text: importRes.ok
+            ? `Conta Google conectada (${user.email || 'ativa'}) e sincronização 2 vias concluída.`
+            : `Conta Google conectada e planilha atualizada (${records.length} comissões).`
+        });
+      } else {
+        setStatusMsg({
+          type: 'error',
+          text: sheetWriteError || importRes.error || 'Conta autorizada, mas não foi possível gravar na planilha.'
+        });
+      }
     } catch (err: any) {
       console.error('Erro ao conectar Google:', err);
       setStatusMsg({
@@ -104,13 +189,49 @@ export const SyncView: React.FC<SyncViewProps> = ({
   const handleSaveConfig = async () => {
     const updated = buildUpdatedSettings();
     onSaveSettings(updated);
-    setStatusMsg({
-      type: 'success',
-      text: 'Configurações salvas na nuvem para todos os dispositivos.',
-    });
-    if (updated.webAppUrl || updated.accessToken) {
-      await onImportFromSheets({ silent: true, settingsOverride: updated });
+    setStatusMsg(null);
+
+    if (updated.webAppUrl) {
+      setIsTestingWebApp(true);
+      const testRes = await testWebAppUrl(updated.webAppUrl);
+      setIsTestingWebApp(false);
+      if (!testRes.ok) {
+        setStatusMsg({
+          type: 'error',
+          text: `Configurações salvas, mas o Apps Script retornou erro: ${testRes.text}`
+        });
+        return;
+      }
+      const importRes = await onImportFromSheets({ silent: true, settingsOverride: updated });
+      if (!importRes.ok) {
+        setStatusMsg({
+          type: 'error',
+          text: importRes.error || 'Apps Script respondeu, mas falhou ao importar dados.'
+        });
+        return;
+      }
+      setStatusMsg({
+        type: 'success',
+        text: `${testRes.text} ${importRes.message || 'Configurações salvas para todos os dispositivos.'}`
+      });
+      return;
     }
+
+    if (updated.accessToken) {
+      const importRes = await onImportFromSheets({ silent: true, settingsOverride: updated });
+      setStatusMsg({
+        type: importRes.ok ? 'success' : 'error',
+        text: importRes.ok
+          ? `Configurações salvas. ${importRes.message || 'Sincronização concluída.'}`
+          : (importRes.error || 'Configurações salvas, mas houve erro ao ler a planilha.')
+      });
+      return;
+    }
+
+    setStatusMsg({
+      type: 'info',
+      text: 'Configurações salvas na nuvem. Configure o Apps Script ou entre com Google para gravar automaticamente na planilha.'
+    });
   };
 
   const executeConfirmedSync = async () => {
@@ -124,6 +245,11 @@ export const SyncView: React.FC<SyncViewProps> = ({
         setStatusMsg({
           type: 'success',
           text: `Sincronização concluída no Google Sheets (${records.length} comissões gravadas).`,
+        });
+      } else {
+        setStatusMsg({
+          type: 'error',
+          text: sheetWriteError || 'Não foi possível gravar na planilha. Verifique se o Apps Script foi implantado como "Qualquer pessoa" ou entre com sua conta Google.',
         });
       }
     } catch (err: any) {
@@ -139,11 +265,25 @@ export const SyncView: React.FC<SyncViewProps> = ({
       setStatusMsg(null);
       const updated = buildUpdatedSettings();
       onSaveSettings(updated);
-      await onImportFromSheets({ silent: false, settingsOverride: updated });
-      setStatusMsg({
-        type: 'success',
-        text: 'Dados lidos da planilha e atualizados no aplicativo e na nuvem.',
-      });
+      const result = await onImportFromSheets({ silent: false, settingsOverride: updated });
+      if (result.ok) {
+        if (result.webAppWarning) {
+          setStatusMsg({
+            type: 'error',
+            text: `${result.message || 'Planilha lida via backup público.'} Atenção no Apps Script: ${result.webAppWarning}`
+          });
+        } else {
+          setStatusMsg({
+            type: 'success',
+            text: result.message || 'Dados lidos da planilha e atualizados no aplicativo e na nuvem.',
+          });
+        }
+      } else {
+        setStatusMsg({
+          type: 'error',
+          text: result.error || 'Não foi possível ler dados da planilha.',
+        });
+      }
     } catch (err: any) {
       setStatusMsg({
         type: 'error',
@@ -203,11 +343,19 @@ export const SyncView: React.FC<SyncViewProps> = ({
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
           <div className="space-y-2 max-w-2xl">
             <div className="inline-flex items-center gap-2 text-xs font-medium text-zinc-500">
-              <span className={`w-1.5 h-1.5 rounded-full ${sheetSettings.webAppUrl || sheetSettings.accessToken ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+              <span className={`w-1.5 h-1.5 rounded-full ${
+                sheetWriteError
+                  ? 'bg-rose-500'
+                  : sheetSettings.webAppUrl || sheetSettings.accessToken
+                    ? 'bg-emerald-500'
+                    : 'bg-amber-500'
+              }`} />
               <span>
-                {sheetSettings.webAppUrl || sheetSettings.accessToken
-                  ? 'Sincronização 2 vias ativa'
-                  : 'Aguardando autorização de gravação'}
+                {sheetWriteError
+                  ? 'Erro na sincronização automática'
+                  : sheetSettings.webAppUrl || sheetSettings.accessToken
+                    ? 'Sincronização 2 vias configurada'
+                    : 'Aguardando autorização de gravação'}
               </span>
             </div>
 
@@ -319,7 +467,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
           </div>
         )}
 
-        {statusMsg && (
+        {statusMsg ? (
           <div
             className={`mt-5 px-4 py-3 rounded-lg border text-xs font-medium flex items-center gap-2 ${
               statusMsg.type === 'success'
@@ -336,7 +484,12 @@ export const SyncView: React.FC<SyncViewProps> = ({
             )}
             <span className="whitespace-pre-line">{statusMsg.text}</span>
           </div>
-        )}
+        ) : sheetWriteError ? (
+          <div className="mt-5 px-4 py-3 rounded-lg border text-xs font-medium flex items-center gap-2 bg-rose-50 border-rose-200 text-rose-800">
+            <AlertCircle className="w-4 h-4 flex-shrink-0" />
+            <span className="whitespace-pre-line">{sheetWriteError}</span>
+          </div>
+        ) : null}
       </div>
 
       {/* Config & Maintenance Grid */}
@@ -395,13 +548,23 @@ export const SyncView: React.FC<SyncViewProps> = ({
                 Copiar código
               </button>
             </div>
-            <input
-              type="text"
-              value={webAppUrl}
-              onChange={(e) => setWebAppUrl(e.target.value)}
-              placeholder="https://script.google.com/macros/s/.../exec"
-              className={`${inputClass} font-mono`}
-            />
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={webAppUrl}
+                onChange={(e) => setWebAppUrl(e.target.value)}
+                placeholder="https://script.google.com/macros/s/.../exec"
+                className={`${inputClass} font-mono flex-1`}
+              />
+              <button
+                type="button"
+                onClick={handleTestWebApp}
+                disabled={isTestingWebApp || isSyncing}
+                className="px-3 h-9 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-xs font-medium transition disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {isTestingWebApp ? 'Testando...' : 'Testar'}
+              </button>
+            </div>
             <p className="text-[11px] text-zinc-500 leading-relaxed">
               Sincroniza iPhone e iPad em tempo real sem depender de login por pop-up.
             </p>

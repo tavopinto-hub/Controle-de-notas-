@@ -249,6 +249,8 @@ export const ContractUploader: React.FC<ContractUploaderProps> = ({
       } else {
         setParcelas(buildEqualInstallments(extractedTotal, extractedCount, extractedFirstDate));
       }
+    } else {
+      setWarningMsg('Nenhum valor de comissão ou parcela foi identificado automaticamente. Confira o trecho enviado ou preencha abaixo manualmente.');
     }
 
     if (mode === 'pdf') {
@@ -269,6 +271,36 @@ export const ContractUploader: React.FC<ContractUploaderProps> = ({
     }
   };
 
+  const parseApiResponse = async (res: Response, kind: 'pdf' | 'texto') => {
+    const rawText = await res.text();
+    let parsed: any = null;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!res.ok || !parsed?.success || !parsed?.data) {
+      if (parsed?.error) throw new Error(parsed.error);
+      if (res.status === 413) {
+        throw new Error('O arquivo enviado é grande demais para o servidor. Reduza o PDF ou cole apenas a parte dos pagamentos.');
+      }
+      if (res.status === 504 || res.status === 408) {
+        throw new Error('A leitura demorou mais que o esperado. Tente novamente ou cole apenas a cláusula de pagamentos.');
+      }
+      if (res.status >= 500) {
+        throw new Error(`Serviço de leitura indisponível no momento (código ${res.status}). Tente novamente em instantes.`);
+      }
+      throw new Error(
+        kind === 'pdf'
+          ? `Não foi possível extrair os dados deste PDF (código ${res.status}).`
+          : `Não foi possível extrair os dados deste texto (código ${res.status}).`
+      );
+    }
+    return parsed;
+  };
+
   const handleAnalyzeText = async (textToProcess: string = contractText) => {
     if (!textToProcess.trim()) {
       setErrorMsg('Cole o texto do contrato ou apenas a parte dos pagamentos antes de analisar.');
@@ -282,23 +314,27 @@ export const ContractUploader: React.FC<ContractUploaderProps> = ({
     setCurrentStep(1);
     setStatusMessage('Analisando texto e identificando parcelas...');
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60000);
+
     try {
       const response = await fetch('/api/contracts/analyze-text', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contractText: textToProcess })
+        body: JSON.stringify({ contractText: textToProcess }),
+        signal: controller.signal
       });
-      const resData = await response.json().catch(() => null);
-
-      if (!response.ok || !resData?.success || !resData?.data) {
-        throw new Error(resData?.error || 'Não foi possível extrair os dados deste texto.');
-      }
-
+      const resData = await parseApiResponse(response, 'texto');
       applyExtractedData(resData.data, 'texto');
     } catch (err: any) {
       console.error(err);
-      setErrorMsg(err?.message || 'Erro ao analisar o texto. Tente novamente.');
+      if (err?.name === 'AbortError') {
+        setErrorMsg('A leitura do texto demorou demais. Tente novamente em instantes.');
+      } else {
+        setErrorMsg(err?.message || 'Erro ao analisar o texto. Tente novamente.');
+      }
     } finally {
+      clearTimeout(timer);
       setIsAiLoading(false);
       setCurrentStep(0);
     }
@@ -327,22 +363,29 @@ export const ContractUploader: React.FC<ContractUploaderProps> = ({
     setCurrentStep(1);
     setStatusMessage(`Lendo "${file.name}" (incluindo tabelas e páginas digitalizadas)...`);
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90000);
+
     try {
       const formData = new FormData();
       formData.append('pdfFile', file);
 
-      const res = await fetch('/api/contracts/analyze', { method: 'POST', body: formData });
-      const resData = await res.json().catch(() => null);
-
-      if (!res.ok || !resData?.success || !resData?.data) {
-        throw new Error(resData?.error || 'Não foi possível extrair os dados deste PDF.');
-      }
-
+      const res = await fetch('/api/contracts/analyze', {
+        method: 'POST',
+        body: formData,
+        signal: controller.signal
+      });
+      const resData = await parseApiResponse(res, 'pdf');
       applyExtractedData(resData.data, 'pdf', resData.filename || file.name);
     } catch (err: any) {
       console.error(err);
-      setErrorMsg(err?.message || 'Erro ao ler o arquivo PDF. Você também pode colar apenas a cláusula de pagamentos na aba "Texto / Pagamentos".');
+      if (err?.name === 'AbortError') {
+        setErrorMsg('A leitura do PDF demorou demais. Tente novamente ou cole a parte dos pagamentos na aba "Texto / Pagamentos".');
+      } else {
+        setErrorMsg(err?.message || 'Erro ao ler o arquivo PDF. Você também pode colar apenas a cláusula de pagamentos na aba "Texto / Pagamentos".');
+      }
     } finally {
+      clearTimeout(timer);
       setIsAiLoading(false);
       setCurrentStep(0);
     }

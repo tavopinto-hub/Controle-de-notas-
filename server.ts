@@ -7,10 +7,21 @@ import * as XLSX from "xlsx";
 import { google } from "googleapis";
 import nodemailer from "nodemailer";
 import cron from "node-cron";
-import { createRequire } from "module";
-
-const require = createRequire(import.meta.url);
-const pdfParse = require("pdf-parse");
+// Lazy CJS/ESM-safe PDF text extraction (avoids createRequire(import.meta.url) crash in dist/server.cjs
+// and avoids pdf-parse@1.1.1's ./test/data/05-versions-space.pdf self-test bug)
+async function extractPdfTextSafe(buffer: Buffer): Promise<string> {
+  try {
+    const mod: any = await import("pdf-parse/lib/pdf-parse.js");
+    const parseFunc = typeof mod === "function" ? mod : (mod?.default || mod?.PDFParse);
+    if (typeof parseFunc === "function") {
+      const pdfData = await parseFunc(buffer);
+      return pdfData?.text ? String(pdfData.text).trim() : "";
+    }
+  } catch (err: any) {
+    console.warn("[PDF ANALYZE] pdf-parse aviso (seguindo com leitura visual multimodal):", err?.message || err);
+  }
+  return "";
+}
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -270,7 +281,8 @@ function stripJsonFences(text: string): string {
 
 async function callGeminiContractExtraction(
   ai: GoogleGenAI,
-  input: string | Array<{ type: string; text?: string; mime_type?: string; data?: string }>
+  input: string | Array<{ type: string; text?: string; mime_type?: string; data?: string }>,
+  thinkingLevel: "minimal" | "low" | "medium" = "low"
 ): Promise<any> {
   const maxAttempts = 2;
   let lastErr: any = null;
@@ -281,6 +293,9 @@ async function callGeminiContractExtraction(
         model: "gemini-helium",
         input: input as any,
         system_instruction: CONTRACT_SYSTEM_INSTRUCTION,
+        generation_config: {
+          thinking_level: thinkingLevel
+        },
         response_format: {
           type: "text",
           mime_type: "application/json",
@@ -301,7 +316,7 @@ async function callGeminiContractExtraction(
       const status = err?.status || err?.statusCode || err?.code;
       const msg = String(err?.message || '');
       const isTransient = status === 429 || status === 500 || status === 502 || status === 503 || status === 504 || /timeout|rate|overloaded|unavailable/i.test(msg);
-      console.error(`[Gemini Extraction Attempt ${attempt}/${maxAttempts} Failed]:`, msg);
+      console.error(`[Gemini Extraction Attempt ${attempt}/${maxAttempts} Failed] status=${status ?? 'n/a'} msg=${msg}`, err?.error || '');
       if (attempt < maxAttempts && isTransient) {
         await new Promise((r) => setTimeout(r, 1200));
         continue;
@@ -477,7 +492,8 @@ app.post("/api/contracts/analyze", (req, res, next) => {
       return res.status(400).json({ error: "Nenhum arquivo PDF válido foi enviado." });
     }
 
-    const isPdf = file.mimetype === 'application/pdf' || /\.pdf$/i.test(file.originalname || '');
+    const hasPdfMagic = file.buffer.subarray(0, 5).toString("ascii").startsWith("%PDF-");
+    const isPdf = hasPdfMagic || file.mimetype === 'application/pdf' || /\.pdf$/i.test(file.originalname || '');
     if (!isPdf) {
       return res.status(400).json({ error: "Formato inválido. Selecione um arquivo PDF (.pdf)." });
     }
@@ -489,18 +505,9 @@ app.post("/api/contracts/analyze", (req, res, next) => {
       });
     }
 
-    // Extract raw text via pdf-parse when available as supplementary cross-check
-    let pdfText = "";
-    try {
-      const parseFunc = typeof pdfParse === "function" ? pdfParse : (pdfParse?.default || pdfParse?.PDFParse);
-      if (typeof parseFunc === "function") {
-        const pdfData = await parseFunc(file.buffer);
-        pdfText = pdfData?.text ? pdfData.text.trim() : "";
-      }
-      console.log(`[PDF ANALYZE] "${file.originalname}" (${file.size} bytes) - pdf-parse: ${pdfText.length} chars`);
-    } catch (pdfErr: any) {
-      console.warn("[PDF ANALYZE] pdf-parse aviso (seguindo com leitura visual multimodal):", pdfErr?.message || pdfErr);
-    }
+    // Extract raw text via pdf-parse safely (supplementary cross-check + text fallback)
+    const pdfText = await extractPdfTextSafe(file.buffer);
+    console.log(`[PDF ANALYZE] "${file.originalname}" (${file.size} bytes) - pdf-parse: ${pdfText.length} chars`);
 
     const base64Pdf = file.buffer.toString("base64");
     const todayIso = formatLocalIsoDate(new Date());
@@ -512,17 +519,31 @@ ${pdfText.length > 40 ? `\nTEXTO EXTRAÍDO COMO APOIO (confira sempre contra o P
 Extraia clube, atleta, contratante, CNPJ/CPF, tipo do contrato, data do contrato, valor total da comissão (soma das parcelas), moeda e TODAS as parcelas com seus valores e datas exatas de vencimento.`;
 
     try {
-      const rawExtracted = await callGeminiContractExtraction(ai, [
-        {
-          type: "document",
-          mime_type: "application/pdf",
-          data: base64Pdf
-        },
-        {
-          type: "text",
-          text: promptText
+      let rawExtracted: any;
+      try {
+        rawExtracted = await callGeminiContractExtraction(ai, [
+          {
+            type: "document",
+            mime_type: "application/pdf",
+            data: base64Pdf
+          },
+          {
+            type: "text",
+            text: promptText
+          }
+        ], "low");
+      } catch (docErr: any) {
+        if (pdfText.length > 40) {
+          console.warn("[PDF ANALYZE] Leitura multimodal falhou, tentando fallback com texto extraído do PDF:", docErr?.message || docErr);
+          rawExtracted = await callGeminiContractExtraction(
+            ai,
+            `Analise o texto extraído do contrato PDF "${file.originalname}". Data atual: ${todayIso}.\n\n"""\n${pdfText.substring(0, 35000)}\n"""\n\nExtraia clube, atleta, contratante, CNPJ/CPF, tipo do contrato, data do contrato, valor total da comissão (soma das parcelas), moeda e TODAS as parcelas com seus valores e datas exatas de vencimento.`,
+            "low"
+          );
+        } else {
+          throw docErr;
         }
-      ]);
+      }
 
       const normalized = normalizeContractExtraction(rawExtracted);
       console.log(`[PDF ANALYZE] Extraído com sucesso: clube="${normalized.clube}", atleta="${normalized.atleta}", total=${normalized.valorComissao}, parcelas=${normalized.parcelas.length}`);
@@ -548,7 +569,7 @@ Extraia clube, atleta, contratante, CNPJ/CPF, tipo do contrato, data do contrato
 });
 
 // Endpoint: Analyze pasted contract text OR payment-only installment snippet
-app.post("/api/contracts/analyze-text", express.json({ limit: "10mb" }), async (req: express.Request, res: express.Response) => {
+app.post("/api/contracts/analyze-text", async (req: express.Request, res: express.Response) => {
   try {
     const { contractText } = req.body || {};
     if (!contractText || typeof contractText !== "string" || !contractText.trim()) {
@@ -578,10 +599,11 @@ Instruções adicionais:
 - Se o trecho contiver APENAS pagamentos/parcelas/vencimentos (sem clube, atleta ou cabeçalho), marque "isPaymentOnly": true e deixe "clube", "atleta", "clienteNome", "tipoContrato", "dataContrato", "numeroContrato" e "clienteCnpjCpf" como string vazia "".
 - Extraia TODAS as parcelas com exatidão (valores diferentes ou iguais, datas exatas, ou datas mensais/bimestrais/trimestrais geradas a partir do 1º vencimento quando indicado).
 - "valorComissao" deve ser a soma exata de todas as parcelas.
+- Todas as datas devem ser retornadas no formato YYYY-MM-DD.
 - Se uma parcela citar apenas mês/ano (ex: "abril/2026" ou "todo dia 10 a partir de maio/2026"), use o dia informado (ou dia 01 se nenhum dia for especificado) no formato YYYY-MM-DD e explique em "observacoes".`;
 
     try {
-      const rawExtracted = await callGeminiContractExtraction(ai, promptText);
+      const rawExtracted = await callGeminiContractExtraction(ai, promptText, "minimal");
       const normalized = normalizeContractExtraction(rawExtracted);
       console.log(`[TEXT ANALYZE] Extraído com sucesso (paymentOnly=${normalized.isPaymentOnly}): clube="${normalized.clube}", total=${normalized.valorComissao}, parcelas=${normalized.parcelas.length}`);
 
@@ -1198,8 +1220,10 @@ app.post("/api/sheets/sync", async (req, res) => {
         console.log(`[Google Sheets] Sincronizando via Google Apps Script WebApp: ${cleanWebAppUrl}`);
         const appRes = await fetch(cleanWebAppUrl, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          // text/plain avoids CORS/redirect quirks while Apps Script still parses e.postData.contents as JSON
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
           redirect: "follow",
+          signal: AbortSignal.timeout(25000),
           body: JSON.stringify({
             action: "sync",
             spreadsheetId: cleanId,
@@ -1214,11 +1238,12 @@ app.post("/api/sheets/sync", async (req, res) => {
         try {
           parsed = JSON.parse(rawText);
         } catch {
-          // If Google Apps Script returned an HTML login page, permission wasn't set to "Anyone"
-          if (rawText.includes("<html") || rawText.includes("accounts.google.com")) {
-            webAppError = "O link do Apps Script pediu login do Google. No editor do Apps Script, reimplante em 'Gerenciar implantações' com 'Quem pode acessar: Qualquer pessoa'.";
+          if (rawText.includes("<html") || rawText.includes("accounts.google.com") || rawText.includes("ServiceLogin")) {
+            webAppError = "O link do Apps Script pediu login do Google. No editor do Apps Script, vá em 'Implantar > Gerenciar implantações > Editar', selecione 'Quem pode acessar: Qualquer pessoa' e publique nova versão.";
+          } else if (appRes.status === 404) {
+            webAppError = "URL do Apps Script não encontrada (404). Verifique se você copiou o link completo terminado em /exec.";
           } else {
-            webAppError = `Resposta inesperada do Apps Script (HTTP ${appRes.status}).`;
+            webAppError = `Resposta inesperada do Apps Script (HTTP ${appRes.status}). Reimplante o Web App como 'Qualquer pessoa'.`;
           }
         }
 
@@ -1234,7 +1259,10 @@ app.post("/api/sheets/sync", async (req, res) => {
           webAppError = parsed.message || "Erro retornado pelo Google Apps Script.";
         }
       } catch (scriptErr: any) {
-        webAppError = scriptErr?.message || "Falha de conexão com o link do Apps Script.";
+        const isTimeout = scriptErr?.name === 'TimeoutError' || scriptErr?.name === 'AbortError';
+        webAppError = isTimeout
+          ? "O Apps Script demorou mais de 25s para responder. Tente novamente em instantes."
+          : (scriptErr?.message || "Falha de conexão com o link do Apps Script.");
         console.warn("[Google Sheets Apps Script Warning]:", scriptErr);
       }
     }
@@ -1502,18 +1530,37 @@ app.post("/api/sheets/read", async (req, res) => {
     }
 
     // 2. Priority 2: Google Apps Script WebApp (?action=read) - works 24/7 across iPhone/iPad/PC!
+    let webAppWarning: string | undefined;
     if (rawMatrix.length === 0 && webAppUrl && webAppUrl.trim().startsWith("http")) {
       try {
         const cleanWebAppUrl = webAppUrl.trim();
         const readUrl = `${cleanWebAppUrl}${cleanWebAppUrl.includes('?') ? '&' : '?'}action=read&sheetName=${encodeURIComponent(sheetName)}`;
-        const appRes = await fetch(readUrl, { method: "GET", redirect: "follow" });
+        const appRes = await fetch(readUrl, {
+          method: "GET",
+          redirect: "follow",
+          signal: AbortSignal.timeout(15000)
+        });
         const rawText = await appRes.text();
-        const parsed = JSON.parse(rawText);
+        let parsed: any = null;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          if (rawText.includes("<html") || rawText.includes("accounts.google.com") || rawText.includes("ServiceLogin")) {
+            webAppWarning = "A URL do Apps Script pediu login Google. Reimplante como 'Quem pode acessar: Qualquer pessoa'.";
+          } else {
+            webAppWarning = `Resposta inesperada do Apps Script (HTTP ${appRes.status}).`;
+          }
+        }
         if (appRes.ok && parsed && parsed.status === "success" && Array.isArray(parsed.rows)) {
           rawMatrix = parsed.rows;
           source = 'webapp';
+        } else if (parsed && parsed.status === "error") {
+          webAppWarning = parsed.message || "Erro retornado pelo Apps Script.";
         }
-      } catch (webAppReadErr) {
+      } catch (webAppReadErr: any) {
+        webAppWarning = webAppReadErr?.name === 'TimeoutError'
+          ? "O Apps Script demorou demais para responder."
+          : (webAppReadErr?.message || "Falha ao conectar na URL do Apps Script.");
         console.warn("[Sheets Read WebApp Warning]:", webAppReadErr);
       }
     }
@@ -1522,7 +1569,7 @@ app.post("/api/sheets/read", async (req, res) => {
     if (rawMatrix.length === 0 && cleanId) {
       try {
         const csvUrl = `https://docs.google.com/spreadsheets/d/${cleanId}/export?format=csv&gid=${encodeURIComponent(gid)}`;
-        const csvRes = await fetch(csvUrl, { redirect: 'follow' });
+        const csvRes = await fetch(csvUrl, { redirect: 'follow', signal: AbortSignal.timeout(15000) });
         if (csvRes.ok) {
           const contentType = (csvRes.headers.get('content-type') || '').toLowerCase();
           const csvText = await csvRes.text();
@@ -1544,7 +1591,7 @@ app.post("/api/sheets/read", async (req, res) => {
     if (rawMatrix.length === 0 && cleanId) {
       try {
         const gvizUrl = `https://docs.google.com/spreadsheets/d/${cleanId}/gviz/tq?tqx=out:json&gid=${encodeURIComponent(gid)}`;
-        const gvizRes = await fetch(gvizUrl, { redirect: 'follow' });
+        const gvizRes = await fetch(gvizUrl, { redirect: 'follow', signal: AbortSignal.timeout(15000) });
         if (gvizRes.ok) {
           const text = await gvizRes.text();
           if (text.includes("google.visualization.Query.setResponse")) {
@@ -1580,16 +1627,18 @@ app.post("/api/sheets/read", async (req, res) => {
       return res.json({
         success: false,
         authRequired: !accessToken && !webAppUrl,
+        webAppWarning,
         rows: [],
         records: [],
         count: 0,
-        message: "Não foi possível ler a planilha automaticamente. Conecte sua conta Google ou configure a URL do Apps Script no botão 'Sheets'."
+        message: webAppWarning || "Não foi possível ler a planilha automaticamente. Conecte sua conta Google ou configure a URL do Apps Script no botão 'Sheets'."
       });
     }
 
     return res.json({
       success: true,
       source,
+      webAppWarning,
       rows: rawMatrix,
       count: Math.max(0, rawMatrix.length - 1),
       message: `Planilha lida com sucesso via ${source === 'oauth' ? 'Google API' : source === 'webapp' ? 'Apps Script' : 'Planilha Google'}.`
@@ -1601,6 +1650,79 @@ app.post("/api/sheets/read", async (req, res) => {
       success: false,
       error: "Erro ao ler a planilha do Google Sheets.",
       details: error.message || String(error)
+    });
+  }
+});
+
+// Endpoint: Test Google Apps Script WebApp URL health & permissions (read-only check)
+app.post("/api/sheets/test-webapp", async (req, res) => {
+  try {
+    const { webAppUrl, sheetName = "Página1" } = req.body || {};
+    const cleanUrl = String(webAppUrl || '').trim();
+    if (!cleanUrl || !cleanUrl.startsWith("http")) {
+      return res.status(400).json({
+        success: false,
+        error: "Cole a URL completa do Apps Script (terminada em /exec)."
+      });
+    }
+    if (!cleanUrl.includes("script.google.com")) {
+      return res.status(400).json({
+        success: false,
+        error: "Esta não parece ser uma URL válida do Google Apps Script (script.google.com/macros/s/.../exec)."
+      });
+    }
+    if (!cleanUrl.includes("/exec")) {
+      return res.status(400).json({
+        success: false,
+        error: "Use a URL da implantação final (terminada em /exec), e não o link de teste (/dev) ou do editor."
+      });
+    }
+
+    const testUrl = `${cleanUrl}${cleanUrl.includes('?') ? '&' : '?'}action=read&sheetName=${encodeURIComponent(sheetName)}`;
+    const appRes = await fetch(testUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: AbortSignal.timeout(15000)
+    });
+    const rawText = await appRes.text();
+
+    let parsed: any = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      if (rawText.includes("<html") || rawText.includes("accounts.google.com") || rawText.includes("ServiceLogin")) {
+        return res.status(400).json({
+          success: false,
+          error: "A URL pediu login do Google. No Apps Script, clique em 'Implantar > Gerenciar implantações > Editar', mude 'Quem pode acessar' para 'Qualquer pessoa' e implante uma nova versão."
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        error: `Resposta inesperada (HTTP ${appRes.status}). Confira se o código do Apps Script foi colado corretamente e reimplantado.`
+      });
+    }
+
+    if (appRes.ok && parsed?.status === "success") {
+      const rowCount = Array.isArray(parsed.rows) ? Math.max(0, parsed.rows.length - 1) : 0;
+      return res.json({
+        success: true,
+        sheetName: parsed.sheetName || sheetName,
+        rowCount,
+        message: `Apps Script conectado! Aba "${parsed.sheetName || sheetName}" com ${rowCount} linha(s) pronta para leitura e gravação automática.`
+      });
+    }
+
+    return res.status(400).json({
+      success: false,
+      error: parsed?.message || `Apps Script retornou erro (HTTP ${appRes.status}).`
+    });
+  } catch (err: any) {
+    const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    return res.status(502).json({
+      success: false,
+      error: isTimeout
+        ? "Tempo esgotado ao testar o Apps Script (mais de 15s). Tente novamente."
+        : `Falha ao conectar no Apps Script: ${err?.message || 'verifique a URL.'}`
     });
   }
 });

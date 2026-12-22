@@ -19,6 +19,17 @@ import {
   APPS_SCRIPT_TWO_WAY_CODE
 } from '../lib/exportUtils';
 
+interface ImportSheetsResult {
+  ok: boolean;
+  source?: string;
+  addedCount?: number;
+  updatedCount?: number;
+  authRequired?: boolean;
+  webAppWarning?: string;
+  error?: string;
+  message?: string;
+}
+
 interface GoogleSheetsModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -26,8 +37,9 @@ interface GoogleSheetsModalProps {
   sheetSettings: GoogleSheetSettings;
   onSaveSettings: (settings: GoogleSheetSettings) => void;
   onSyncToSheets: (recordsToSync?: CommissionRecord[], isUserInitiated?: boolean, settingsOverride?: GoogleSheetSettings) => Promise<boolean>;
-  onImportFromSheets: (options?: { silent?: boolean; settingsOverride?: GoogleSheetSettings }) => Promise<void>;
+  onImportFromSheets: (options?: { silent?: boolean; settingsOverride?: GoogleSheetSettings }) => Promise<ImportSheetsResult>;
   isSyncing: boolean;
+  sheetWriteError?: string | null;
 }
 
 export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
@@ -39,13 +51,15 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
   onSyncToSheets,
   onImportFromSheets,
   isSyncing,
+  sheetWriteError,
 }) => {
   const [sheetUrl, setSheetUrl] = useState(sheetSettings.spreadsheetUrl);
   const [sheetName, setSheetName] = useState(sheetSettings.sheetName || 'Página1');
   const [webAppUrl, setWebAppUrl] = useState(sheetSettings.webAppUrl || '');
   const [autoSync, setAutoSync] = useState(sheetSettings.autoSyncOnUpload);
-  const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
   const [isAuthorizing, setIsAuthorizing] = useState(false);
+  const [isTestingWebApp, setIsTestingWebApp] = useState(false);
   const [showOverwriteConfirm, setShowOverwriteConfirm] = useState(false);
 
   useEffect(() => {
@@ -64,16 +78,74 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
 
   const currentSpreadsheetId = extractSpreadsheetId(sheetUrl);
 
-  const buildUpdatedSettings = (extra?: Partial<GoogleSheetSettings>): GoogleSheetSettings => ({
-    ...sheetSettings,
-    spreadsheetUrl: sheetUrl.trim(),
-    spreadsheetId: extractSpreadsheetId(sheetUrl),
-    sheetName: sheetName.trim() || 'Página1',
-    webAppUrl: webAppUrl.trim(),
-    autoSyncOnUpload: autoSync,
-    isConnected: true,
-    ...extra
-  });
+  const buildUpdatedSettings = (extra?: Partial<GoogleSheetSettings>): GoogleSheetSettings => {
+    const trimmedWebApp = webAppUrl.trim();
+    const hasWriteAccess = Boolean(trimmedWebApp || extra?.accessToken || sheetSettings.accessToken);
+    return {
+      ...sheetSettings,
+      spreadsheetUrl: sheetUrl.trim(),
+      spreadsheetId: extractSpreadsheetId(sheetUrl),
+      sheetName: sheetName.trim() || 'Página1',
+      webAppUrl: trimmedWebApp,
+      autoSyncOnUpload: autoSync,
+      isConnected: hasWriteAccess,
+      ...extra
+    };
+  };
+
+  const testWebAppUrl = async (urlToTest: string): Promise<{ ok: boolean; text: string }> => {
+    try {
+      const res = await fetch('/api/sheets/test-webapp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ webAppUrl: urlToTest.trim() })
+      });
+      const raw = await res.text();
+      let data: any = null;
+      try {
+        data = raw ? JSON.parse(raw) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok || !data?.success) {
+        return {
+          ok: false,
+          text: data?.error || `Falha ao testar Apps Script (HTTP ${res.status}).`
+        };
+      }
+      return {
+        ok: true,
+        text: data.message || `Conexão confirmada! Aba "${data.sheetName || 'ativa'}" (${data.rowCount ?? 0} linhas).`
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        text: err?.message || 'Erro de rede ao testar a URL do Apps Script.'
+      };
+    }
+  };
+
+  const handleTestWebApp = async () => {
+    const trimmed = webAppUrl.trim();
+    if (!trimmed) {
+      setStatusMsg({
+        type: 'error',
+        text: 'Cole primeiro a URL do Apps Script terminando em /exec.'
+      });
+      return;
+    }
+    setIsTestingWebApp(true);
+    setStatusMsg(null);
+    try {
+      const result = await testWebAppUrl(trimmed);
+      setStatusMsg({
+        type: result.ok ? 'success' : 'error',
+        text: result.text
+      });
+    } finally {
+      setIsTestingWebApp(false);
+    }
+  };
 
   const handleGoogleConnect = async () => {
     setIsAuthorizing(true);
@@ -87,12 +159,25 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
       onSaveSettings(newSettings);
 
       setStatusMsg({
-        type: 'success',
+        type: 'info',
         text: `Conta Google autorizada (${user.email || 'conectada'}). Sincronizando 2 vias...`
       });
 
-      await onImportFromSheets({ silent: true, settingsOverride: newSettings });
-      await onSyncToSheets(undefined, true, newSettings);
+      const importRes = await onImportFromSheets({ silent: true, settingsOverride: newSettings });
+      const syncOk = await onSyncToSheets(undefined, true, newSettings);
+      if (syncOk) {
+        setStatusMsg({
+          type: 'success',
+          text: importRes.ok
+            ? `Conta Google conectada (${user.email || 'ativa'}) e sincronização 2 vias concluída.`
+            : `Conta Google conectada e planilha atualizada (${records.length} linhas).`
+        });
+      } else {
+        setStatusMsg({
+          type: 'error',
+          text: sheetWriteError || importRes.error || 'Conta autorizada, mas não foi possível gravar na planilha.'
+        });
+      }
     } catch (err: any) {
       console.error('Erro ao conectar Google:', err);
       setStatusMsg({
@@ -107,14 +192,49 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
   const handleSave = async () => {
     const updated = buildUpdatedSettings();
     onSaveSettings(updated);
-    setStatusMsg({
-      type: 'success',
-      text: 'Configurações salvas na nuvem para todos os dispositivos (iPhone, iPad e PC).',
-    });
+    setStatusMsg(null);
 
-    if (updated.webAppUrl || updated.accessToken) {
-      await onImportFromSheets({ silent: true, settingsOverride: updated });
+    if (updated.webAppUrl) {
+      setIsTestingWebApp(true);
+      const testRes = await testWebAppUrl(updated.webAppUrl);
+      setIsTestingWebApp(false);
+      if (!testRes.ok) {
+        setStatusMsg({
+          type: 'error',
+          text: `Configurações salvas, mas o Apps Script retornou erro: ${testRes.text}`
+        });
+        return;
+      }
+      const importRes = await onImportFromSheets({ silent: true, settingsOverride: updated });
+      if (!importRes.ok) {
+        setStatusMsg({
+          type: 'error',
+          text: importRes.error || 'Apps Script respondeu, mas falhou ao importar dados.'
+        });
+        return;
+      }
+      setStatusMsg({
+        type: 'success',
+        text: `${testRes.text} ${importRes.message || 'Configurações salvas para iPhone, iPad e PC.'}`
+      });
+      return;
     }
+
+    if (updated.accessToken) {
+      const importRes = await onImportFromSheets({ silent: true, settingsOverride: updated });
+      setStatusMsg({
+        type: importRes.ok ? 'success' : 'error',
+        text: importRes.ok
+          ? `Configurações salvas. ${importRes.message || 'Sincronização concluída.'}`
+          : (importRes.error || 'Configurações salvas, mas houve erro ao ler a planilha.')
+      });
+      return;
+    }
+
+    setStatusMsg({
+      type: 'info',
+      text: 'Configurações salvas na nuvem. Para gravar automaticamente na planilha, configure o Apps Script ou entre com Google.'
+    });
   };
 
   const executeConfirmedSync = async () => {
@@ -128,6 +248,11 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
         setStatusMsg({
           type: 'success',
           text: `Sincronização concluída no Google Sheets (${records.length} linhas gravadas).`,
+        });
+      } else {
+        setStatusMsg({
+          type: 'error',
+          text: sheetWriteError || 'Não foi possível gravar na planilha. Verifique se o Apps Script foi implantado como "Qualquer pessoa" ou entre com sua conta Google.',
         });
       }
     } catch (err: any) {
@@ -143,11 +268,25 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
       setStatusMsg(null);
       const updated = buildUpdatedSettings();
       onSaveSettings(updated);
-      await onImportFromSheets({ silent: false, settingsOverride: updated });
-      setStatusMsg({
-        type: 'success',
-        text: 'Leitura do Google Sheets concluída e sincronizada com a nuvem.',
-      });
+      const result = await onImportFromSheets({ silent: false, settingsOverride: updated });
+      if (result.ok) {
+        if (result.webAppWarning) {
+          setStatusMsg({
+            type: 'error',
+            text: `${result.message || 'Planilha lida via backup público.'} Atenção no Apps Script: ${result.webAppWarning}`
+          });
+        } else {
+          setStatusMsg({
+            type: 'success',
+            text: result.message || 'Leitura do Google Sheets concluída e sincronizada com a nuvem.'
+          });
+        }
+      } else {
+        setStatusMsg({
+          type: 'error',
+          text: result.error || 'Não foi possível ler dados da planilha do Google Sheets.'
+        });
+      }
     } catch (err: any) {
       setStatusMsg({
         type: 'error',
@@ -287,13 +426,23 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
               </button>
             </div>
 
-            <input
-              type="text"
-              value={webAppUrl}
-              onChange={(e) => setWebAppUrl(e.target.value)}
-              placeholder="https://script.google.com/macros/s/.../exec"
-              className={`${inputClass} font-mono`}
-            />
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={webAppUrl}
+                onChange={(e) => setWebAppUrl(e.target.value)}
+                placeholder="https://script.google.com/macros/s/.../exec"
+                className={`${inputClass} font-mono flex-1`}
+              />
+              <button
+                type="button"
+                onClick={handleTestWebApp}
+                disabled={isTestingWebApp || isSyncing}
+                className="px-3 h-9 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-xs font-medium transition disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {isTestingWebApp ? 'Testando...' : 'Testar'}
+              </button>
+            </div>
 
             <ol className="text-[11px] text-zinc-500 list-decimal list-inside space-y-0.5 leading-relaxed">
               <li>Na planilha, abra <strong className="text-zinc-700 font-medium">Extensões &gt; Apps Script</strong> e cole o código copiado.</li>
@@ -442,12 +591,14 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
           </div>
 
           {/* Inline Status */}
-          {statusMsg && (
+          {statusMsg ? (
             <div
               className={`px-3.5 py-2.5 rounded-lg border text-xs font-medium flex items-center gap-2 ${
                 statusMsg.type === 'success'
                   ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                  : 'bg-rose-50 border-rose-200 text-rose-800'
+                  : statusMsg.type === 'error'
+                    ? 'bg-rose-50 border-rose-200 text-rose-800'
+                    : 'bg-zinc-50 border-zinc-200 text-zinc-700'
               }`}
             >
               {statusMsg.type === 'success' ? (
@@ -457,7 +608,12 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
               )}
               <span className="whitespace-pre-line">{statusMsg.text}</span>
             </div>
-          )}
+          ) : sheetWriteError ? (
+            <div className="px-3.5 py-2.5 rounded-lg border text-xs font-medium flex items-center gap-2 bg-rose-50 border-rose-200 text-rose-800">
+              <AlertCircle className="w-4 h-4 flex-shrink-0" />
+              <span className="whitespace-pre-line">{sheetWriteError}</span>
+            </div>
+          ) : null}
 
           {/* Column Mapping */}
           <div className="space-y-2">

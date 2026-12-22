@@ -149,13 +149,16 @@ export const APPS_SCRIPT_TWO_WAY_CODE = `function doGet(e) {
       return ContentService.createTextOutput(JSON.stringify({
         status: "success",
         action: "read",
+        version: "2.0",
         sheetName: sheet.getName(),
+        rowCount: Math.max(0, lastRow - 1),
         rows: values
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
     return ContentService.createTextOutput(JSON.stringify({
       status: "success",
+      version: "2.0",
       message: "Integração MMB Sports 2-Vias Ativa!",
       sheetName: sheet.getName()
     })).setMimeType(ContentService.MimeType.JSON);
@@ -168,6 +171,7 @@ export const APPS_SCRIPT_TWO_WAY_CODE = `function doGet(e) {
 }
 
 function doPost(e) {
+  var lock = LockService.getScriptLock();
   try {
     if (!e || !e.postData || !e.postData.contents) {
       return ContentService.createTextOutput(JSON.stringify({
@@ -176,15 +180,17 @@ function doPost(e) {
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
+    lock.waitLock(15000);
+
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var data = JSON.parse(e.postData.contents);
     var sheet = (data.sheetName && ss.getSheetByName(data.sheetName)) ? ss.getSheetByName(data.sheetName) : ss.getSheets()[0];
 
     var headers = data.headers || ["DATA","VALOR MMB","Clube","Atleta","Tipo de contrato","NF","Parcelas","Pagamento","PAGO OU NÃO","Data do contrato","OBS","ID_APP"];
-    var rows = data.rows || [];
+    var rows = Array.isArray(data.rows) ? data.rows : [];
     var numCols = headers.length;
 
-    // Ensure header row
+    // Ensure header row (preserves user's existing column titles, only fills column L = ID_APP if blank)
     if (sheet.getLastRow() === 0) {
       sheet.getRange(1, 1, 1, numCols).setValues([headers]);
     } else {
@@ -194,26 +200,50 @@ function doPost(e) {
       }
     }
 
-    // Clear existing rows below header cleanly
+    var normalizeRow = function(r) {
+      var rowCopy = [];
+      for (var c = 0; c < numCols; c++) {
+        rowCopy.push(r[c] !== undefined && r[c] !== null ? r[c] : "");
+      }
+      return rowCopy;
+    };
+
+    if (data.action === "append" && rows.length > 0) {
+      var startRow = sheet.getLastRow() + 1;
+      var appendRows = rows.map(normalizeRow);
+      sheet.getRange(startRow, 1, appendRows.length, numCols).setValues(appendRows);
+      SpreadsheetApp.flush();
+      return ContentService.createTextOutput(JSON.stringify({
+        status: "success",
+        action: "append",
+        count: appendRows.length,
+        sheetName: sheet.getName()
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // Protect against accidental empty payload wiping existing data
+    if (rows.length === 0 && !data.allowEmpty) {
+      return ContentService.createTextOutput(JSON.stringify({
+        status: "error",
+        message: "Lista vazia recebida — planilha mantida intacta por segurança."
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
     var lastRow = sheet.getLastRow();
     if (lastRow > 1) {
       sheet.getRange(2, 1, lastRow - 1, Math.max(sheet.getLastColumn(), numCols)).clearContent();
     }
 
-    // Batch write all rows in 1 fast atomic call
     if (rows.length > 0) {
-      var normalizedRows = rows.map(function(r) {
-        var rowCopy = [];
-        for (var c = 0; c < numCols; c++) {
-          rowCopy.push(r[c] !== undefined && r[c] !== null ? r[c] : "");
-        }
-        return rowCopy;
-      });
+      var normalizedRows = rows.map(normalizeRow);
       sheet.getRange(2, 1, normalizedRows.length, numCols).setValues(normalizedRows);
     }
 
+    SpreadsheetApp.flush();
+
     return ContentService.createTextOutput(JSON.stringify({
       status: "success",
+      action: "sync",
       count: rows.length,
       sheetName: sheet.getName()
     })).setMimeType(ContentService.MimeType.JSON);
@@ -222,6 +252,7 @@ function doPost(e) {
       status: "error",
       message: err.toString()
     })).setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    try { lock.releaseLock(); } catch (ignore) {}
   }
 }`;
-

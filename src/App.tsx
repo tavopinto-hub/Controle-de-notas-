@@ -178,8 +178,8 @@ export default function App() {
       spreadsheetId: '1a3htxEDuwXFKlP1EZLT8ANAOYnY-oXX_pejinjDHK1A',
       sheetName: 'Página1',
       autoSyncOnUpload: true,
-      isConnected: true,
-      lastSyncedAt: new Date().toISOString()
+      isConnected: false,
+      lastSyncedAt: undefined
     };
     try {
       const saved = localStorage.getItem(STORAGE_KEY_SHEETS);
@@ -190,7 +190,11 @@ export default function App() {
         if (!rest.spreadsheetId || rest.spreadsheetId === '1uHR-aXyI5q_wOc_uH8v_dkDG7LP-uziyDutEcOhElB4') {
           return { ...rest, ...defaultSettings };
         }
-        return { ...defaultSettings, ...rest };
+        return {
+          ...defaultSettings,
+          ...rest,
+          isConnected: Boolean(rest.webAppUrl)
+        };
       }
     } catch (e) {
       console.error(e);
@@ -198,16 +202,7 @@ export default function App() {
     return defaultSettings;
   });
 
-  const [notifications, setNotifications] = useState<AppNotification[]>([
-    {
-      id: 'notif-1',
-      titulo: 'Sincronização Google Sheets Ativa',
-      mensagem: 'Sua planilha do Google Sheets (ID: 1a3htxEDuwXFKlP1EZLT8ANAOYnY-oXX_pejinjDHK1A) foi conectada e atualizada com sucesso.',
-      tipo: 'sucesso',
-      data: 'Hoje 09:30',
-      lida: false
-    }
-  ]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
 
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'info' | 'error' } | null>(null);
 
@@ -252,6 +247,7 @@ export default function App() {
   const [isSheetsSyncing, setIsSheetsSyncing] = useState(false);
   const [cloudStatus, setCloudStatus] = useState<'connecting' | 'synced' | 'error'>('connecting');
   const [needsSheetWriteAuth, setNeedsSheetWriteAuth] = useState(false);
+  const [sheetWriteError, setSheetWriteError] = useState<string | null>(null);
 
   // Always-fresh refs to prevent stale closures in Firestore listeners & async Sheet polls
   const recordsRef = useRef<CommissionRecord[]>(records);
@@ -260,6 +256,10 @@ export default function App() {
   const firestoreReadyRef = useRef(false);
   const hasRunInitialSheetSyncRef = useRef(false);
   const lastSheetWriteAtRef = useRef(0);
+  const sheetSyncEpochRef = useRef(0);
+  const pendingSheetPushRef = useRef(false);
+  const recentlyDeletedIdsRef = useRef<Set<string>>(new Set());
+  const flushSheetPushRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     recordsRef.current = records;
@@ -310,17 +310,36 @@ export default function App() {
     }
   }, [records]);
 
+  // Helper to safely parse JSON responses (prevents "Unexpected token '<'" on 502/504 HTML pages)
+  const parseJsonSafely = async (res: Response): Promise<any> => {
+    const raw = await res.text();
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  };
+
   // Google Sheets Import handler (Sheet -> App + Firestore, without creating duplicates)
-  const handleImportFromSheets = useCallback(async (options?: { silent?: boolean; settingsOverride?: GoogleSheetSettings }): Promise<void> => {
+  const handleImportFromSheets = useCallback(async (options?: {
+    silent?: boolean;
+    settingsOverride?: GoogleSheetSettings;
+  }): Promise<{ ok: boolean; source?: string; addedCount?: number; updatedCount?: number; authRequired?: boolean; webAppWarning?: string; error?: string; message?: string }> => {
     const silent = options?.silent ?? false;
     const activeSettings = options?.settingsOverride || sheetSettingsRef.current;
 
     if (!activeSettings.spreadsheetId && !activeSettings.webAppUrl) {
-      if (!silent) showToast('Informe o link da planilha do Google Sheets primeiro.', 'info');
-      return;
+      const msg = 'Informe o link da planilha do Google Sheets primeiro.';
+      if (!silent) showToast(msg, 'info');
+      return { ok: false, error: msg };
     }
 
-    if (isSheetsSyncingRef.current) return;
+    if (isSheetsSyncingRef.current) {
+      return { ok: false, error: 'Outra sincronização já está em andamento. Aguarde um instante.' };
+    }
+
+    const startEpoch = sheetSyncEpochRef.current;
     isSheetsSyncingRef.current = true;
     setIsSheetsSyncing(true);
 
@@ -329,6 +348,9 @@ export default function App() {
       let loadedRecords: CommissionRecord[] = [];
       let serverResponded = false;
       let serverAuthRequired = false;
+      let serverSource = '';
+      let serverWebAppWarning: string | undefined;
+      let serverError: string | undefined;
 
       // 1. Server API route (OAuth API v4 -> Apps Script WebApp ?action=read -> CSV -> GViz)
       try {
@@ -343,19 +365,24 @@ export default function App() {
             accessToken: activeToken
           })
         });
-        if (res.ok) {
+        const data = await parseJsonSafely(res);
+        if (res.ok && data) {
           serverResponded = true;
-          const data = await res.json();
-          if (data.authRequired) {
-            serverAuthRequired = true;
-          }
+          serverSource = data.source || '';
+          serverWebAppWarning = data.webAppWarning;
+          if (data.authRequired) serverAuthRequired = true;
           if (data.success && Array.isArray(data.rows) && data.rows.length > 0) {
             loadedRecords = parseSheetMatrixToRecords(data.rows);
           } else if (data.success && Array.isArray(data.records) && data.records.length > 0) {
             loadedRecords = data.records;
+          } else if (!data.success && (data.error || data.message)) {
+            serverError = data.error || data.message;
           }
+        } else {
+          serverError = data?.error || `Falha ao ler a planilha (HTTP ${res.status}).`;
         }
-      } catch (serverErr) {
+      } catch (serverErr: any) {
+        serverError = serverErr?.message || 'Erro de conexão com o servidor ao ler a planilha.';
         console.warn('Server sheets read endpoint failed:', serverErr);
       }
 
@@ -363,11 +390,21 @@ export default function App() {
       if (!serverResponded && loadedRecords.length === 0 && activeSettings.spreadsheetId) {
         try {
           loadedRecords = await fetchSheetRecordsDirectly(activeSettings.spreadsheetId);
+          serverSource = 'gviz';
+          serverError = undefined;
         } catch (directErr) {
-          if (!silent) {
-            console.warn('Direct Google Sheets fetch skipped:', directErr);
-          }
+          if (!silent) console.warn('Direct Google Sheets fetch skipped:', directErr);
         }
+      }
+
+      // Discard stale read if the user added/edited/deleted something locally while we were fetching!
+      if (sheetSyncEpochRef.current !== startEpoch) {
+        return { ok: true, source: serverSource, addedCount: 0, updatedCount: 0, message: 'Leitura ignorada para preservar alteração recente feita no app.' };
+      }
+
+      // Filter out any IDs recently deleted in the app whose push hasn't completed yet
+      if (recentlyDeletedIdsRef.current.size > 0) {
+        loadedRecords = loadedRecords.filter((r) => !recentlyDeletedIdsRef.current.has(r.id));
       }
 
       if (loadedRecords.length > 0) {
@@ -390,28 +427,44 @@ export default function App() {
               console.warn('Firestore zero-cleanup sync:', err);
             });
           }
-          showToast(
-            `Planilha -> App: +${addedCount} nova(s), ${updatedCount} atualizada(s)!`,
-            'success'
-          );
-        } else if (!silent) {
-          showToast('Tudo sincronizado! Nenhuma novidade na planilha do Google Sheets.', 'info');
+          const msg = `Planilha → App: +${addedCount} nova(s), ${updatedCount} atualizada(s).`;
+          showToast(msg, 'success');
+          if (serverWebAppWarning) {
+            setSheetWriteError(serverWebAppWarning);
+          }
+          return { ok: true, source: serverSource, addedCount, updatedCount, webAppWarning: serverWebAppWarning, message: msg };
         }
-      } else if (!silent) {
-        if (serverAuthRequired) {
-          showToast('Conecte sua conta Google ou salve a URL do Apps Script no botão "Sheets" para ler a planilha.', 'info');
-        } else {
-          showToast('Nenhum registro encontrado na planilha do Google Sheets.', 'info');
+
+        if (serverWebAppWarning) {
+          setSheetWriteError(serverWebAppWarning);
         }
+        const msg = 'Planilha lida: nenhuma novidade encontrada.';
+        if (!silent) showToast(msg, 'info');
+        return { ok: true, source: serverSource, addedCount: 0, updatedCount: 0, webAppWarning: serverWebAppWarning, message: msg };
       }
+
+      if (serverAuthRequired) {
+        const msg = 'Conecte sua conta Google ou configure a URL do Apps Script para ler a planilha.';
+        if (!silent) showToast(msg, 'info');
+        return { ok: false, authRequired: true, error: msg };
+      }
+
+      const failMsg = serverWebAppWarning || serverError || 'Nenhum registro encontrado na planilha do Google Sheets.';
+      if (!silent) showToast(failMsg, serverError || serverWebAppWarning ? 'error' : 'info');
+      return { ok: false, error: failMsg, webAppWarning: serverWebAppWarning };
     } catch (err: any) {
+      const msg = err?.message || 'Erro ao ler a planilha.';
       console.error('Erro ao importar do Google Sheets:', err);
-      if (!silent) {
-        showToast(`Aviso: ${err.message || 'Erro ao ler a planilha'}`, 'info');
-      }
+      if (!silent) showToast(`Erro: ${msg}`, 'error');
+      return { ok: false, error: msg };
     } finally {
       isSheetsSyncingRef.current = false;
       setIsSheetsSyncing(false);
+      // Immediately flush any queued App -> Sheet write that arrived during this read!
+      if (pendingSheetPushRef.current && flushSheetPushRef.current) {
+        pendingSheetPushRef.current = false;
+        window.setTimeout(() => flushSheetPushRef.current?.(), 50);
+      }
     }
   }, [showToast]);
 
@@ -530,7 +583,8 @@ export default function App() {
     const canAutoPull = () => {
       const s = sheetSettingsRef.current;
       const recentlyWrote = Date.now() - lastSheetWriteAtRef.current < 5000;
-      return !recentlyWrote && firestoreReadyRef.current && Boolean(s.spreadsheetId || s.webAppUrl);
+      const hasPendingWrite = pendingSheetPushRef.current || recentlyDeletedIdsRef.current.size > 0;
+      return !recentlyWrote && !hasPendingWrite && firestoreReadyRef.current && Boolean(s.spreadsheetId || s.webAppUrl);
     };
 
     const intervalId = window.setInterval(() => {
@@ -554,13 +608,18 @@ export default function App() {
     };
   }, [handleImportFromSheets]);
 
-  // Google Sheets Push handler (App -> Google Sheets)
+  // Google Sheets Push handler (App -> Google Sheets) with write queueing
   const handleSyncToSheets = useCallback(async (
     targetRecords?: CommissionRecord[],
     isUserInitiated: boolean = false,
     settingsOverride?: GoogleSheetSettings
   ): Promise<boolean> => {
-    if (isSheetsSyncingRef.current) return false;
+    if (isSheetsSyncingRef.current) {
+      // Never drop local edits while a background pull or previous push is in flight!
+      pendingSheetPushRef.current = true;
+      sheetSyncEpochRef.current += 1;
+      return true;
+    }
     isSheetsSyncingRef.current = true;
     setIsSheetsSyncing(true);
 
@@ -581,14 +640,17 @@ export default function App() {
         })
       });
 
-      let data = await res.json();
+      let data = await parseJsonSafely(res);
+      if (!data) {
+        throw new Error(`Servidor respondeu com erro inesperado (HTTP ${res.status}).`);
+      }
 
       if (res.status === 401 || data.authRequired) {
         clearCachedAccessToken();
       }
 
       // If auth is required and user explicitly clicked sync, trigger 1-click Google popup login
-      if (data.authRequired && isUserInitiated) {
+      if (data.authRequired && isUserInitiated && !activeSettings.webAppUrl) {
         try {
           const { accessToken } = await googleSignIn();
           activeToken = accessToken;
@@ -610,33 +672,40 @@ export default function App() {
               records: recordsToSync
             })
           });
-          data = await res.json();
+          data = (await parseJsonSafely(res)) || { success: false, error: `HTTP ${res.status}` };
         } catch (authErr: any) {
           console.warn('User cancelled or failed Google Sign in:', authErr);
-          if (authErr?.message) {
-            showToast(authErr.message, 'info');
-            setNeedsSheetWriteAuth(true);
-            return false;
-          }
+          const msg = authErr?.message || 'Autorização Google cancelada.';
+          setSheetWriteError(msg);
+          setNeedsSheetWriteAuth(true);
+          showToast(msg, 'info');
+          return false;
         }
       }
 
       if (!res.ok || !data.success) {
+        const errMsg = data.error || data.message || 'Falha ao gravar na planilha do Google Sheets.';
         if (data.authRequired) {
           setNeedsSheetWriteAuth(true);
+          setSheetWriteError(data.error || null);
           showToast(
             isUserInitiated
-              ? 'Autorize sua conta Google ou salve a URL do Apps Script no botão "Sheets" para enviar à planilha.'
-              : 'Salvo na nuvem (iPhone/iPad). Clique no aviso acima para gravar também no Google Sheets.',
+              ? errMsg
+              : 'Salvo na nuvem. Conecte sua conta Google ou configure o Apps Script para gravar na planilha.',
             'info'
           );
           return false;
         }
-        throw new Error(data.error || data.message || 'Falha ao sincronizar com Google Sheets');
+        setSheetWriteError(errMsg);
+        setNeedsSheetWriteAuth(false);
+        showToast(errMsg, 'error');
+        return false;
       }
 
       lastSheetWriteAtRef.current = Date.now();
+      recentlyDeletedIdsRef.current.clear();
       setNeedsSheetWriteAuth(false);
+      setSheetWriteError(null);
       handleUpdateSheetSettings({
         ...activeSettings,
         accessToken: activeToken || activeSettings.accessToken,
@@ -644,17 +713,29 @@ export default function App() {
         isConnected: true
       });
 
-      showToast(`Google Sheets atualizado em tempo real (${recordsToSync.length} comissões)!`, 'success');
+      showToast(`Google Sheets atualizado (${recordsToSync.length} comissões)!`, 'success');
       return true;
     } catch (err: any) {
+      const msg = err?.message || 'Verifique a conexão na aba Sincronização.';
       console.error('Erro ao sincronizar com Google Sheets:', err);
-      showToast(`Atenção ao alimentar Google Sheets: ${err.message || 'Verifique a conexão no modal Sheets'}`, 'info');
+      setSheetWriteError(msg);
+      showToast(`Erro ao alimentar Google Sheets: ${msg}`, 'error');
       return false;
     } finally {
       isSheetsSyncingRef.current = false;
       setIsSheetsSyncing(false);
+      if (pendingSheetPushRef.current) {
+        pendingSheetPushRef.current = false;
+        window.setTimeout(() => flushSheetPushRef.current?.(), 100);
+      }
     }
   }, [handleUpdateSheetSettings, showToast]);
+
+  useEffect(() => {
+    flushSheetPushRef.current = () => {
+      handleSyncToSheets(recordsRef.current).catch(() => {});
+    };
+  }, [handleSyncToSheets]);
 
   // Manual Cloud Sync button in Header
   const handleForceCloudSync = useCallback(async () => {
@@ -870,6 +951,7 @@ export default function App() {
     }
 
     // Always feed into Google Sheets on every contract inclusion
+    sheetSyncEpochRef.current += 1;
     if (sheetSettingsRef.current.autoSyncOnUpload !== false) {
       handleSyncToSheets(updatedRecords).catch((e) => console.warn('Sync Google Sheets notice:', e));
     }
@@ -891,6 +973,7 @@ export default function App() {
       saveBatchRecordsToFirestore(updatedList).catch((err) => console.warn('Firestore update sync:', err));
     }
     showToast(`Comissão de ${updatedRecord.clienteNome || updatedRecord.clube || updatedRecord.atleta} atualizada.`);
+    sheetSyncEpochRef.current += 1;
     if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
       handleSyncToSheets(updatedList).catch((e) => console.warn('Sync notice:', e));
     }
@@ -907,6 +990,8 @@ export default function App() {
     if (!recordToDelete) return;
     const targetId = recordToDelete.id;
     const targetName = recordToDelete.clienteNome || recordToDelete.clube || 'Comissão';
+    sheetSyncEpochRef.current += 1;
+    recentlyDeletedIdsRef.current.add(targetId);
     const updatedList = recordsRef.current.filter((r) => r.id !== targetId);
     recordsRef.current = updatedList;
     setRecords(updatedList);
@@ -946,6 +1031,7 @@ export default function App() {
       console.warn('Firestore modal save sync:', err);
       showToast('Erro ao salvar registro na nuvem.', 'error');
     });
+    sheetSyncEpochRef.current += 1;
     if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
       handleSyncToSheets(updatedList).catch((e) => console.warn('Sync modal notice:', e));
     }
@@ -992,6 +1078,7 @@ export default function App() {
       console.warn('Firestore batch modal save sync:', err);
       showToast('Erro ao salvar parcelas na nuvem.', 'error');
     });
+    sheetSyncEpochRef.current += 1;
     if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
       handleSyncToSheets(updatedList).catch((e) => console.warn('Sync batch modal notice:', e));
     }
@@ -1064,6 +1151,7 @@ export default function App() {
       showToast('Erro ao salvar comissões duplicadas na nuvem.', 'error');
     });
 
+    sheetSyncEpochRef.current += 1;
     if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
       handleSyncToSheets(updatedList).catch((e) => console.warn('Sync duplicate batch notice:', e));
     }
@@ -1147,13 +1235,21 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Subtle Banner when App changes need Google Sheet Write Authorization */}
-        {needsSheetWriteAuth && (
-          <div className="mb-6 px-4 py-3.5 bg-amber-50 border border-amber-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="text-sm text-amber-900">
-              <p className="font-medium">Alterações salvas na nuvem, aguardando envio para a planilha Google.</p>
-              <p className="text-xs text-amber-800/80 mt-0.5">
-                Conecte sua conta Google ou configure a URL do Apps Script para gravar automaticamente.
+        {/* Banner when App changes need Google Sheet Write Authorization or hit a real sync error */}
+        {(needsSheetWriteAuth || sheetWriteError) && (
+          <div className={`mb-6 px-4 py-3.5 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 border ${
+            sheetWriteError && !needsSheetWriteAuth
+              ? 'bg-rose-50 border-rose-200 text-rose-900'
+              : 'bg-amber-50 border-amber-200 text-amber-900'
+          }`}>
+            <div className="text-sm">
+              <p className="font-medium">
+                {sheetWriteError && !needsSheetWriteAuth
+                  ? 'Erro ao sincronizar automaticamente com a planilha Google.'
+                  : 'Alterações salvas na nuvem, aguardando envio para a planilha Google.'}
+              </p>
+              <p className={`text-xs mt-0.5 ${sheetWriteError && !needsSheetWriteAuth ? 'text-rose-800/90' : 'text-amber-800/80'}`}>
+                {sheetWriteError || 'Conecte sua conta Google ou configure a URL do Apps Script para gravar automaticamente.'}
               </p>
             </div>
             <div className="flex items-center gap-2 flex-shrink-0">
@@ -1162,7 +1258,7 @@ export default function App() {
                 onClick={() => handleSyncToSheets(undefined, true)}
                 className="px-3.5 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-lg text-xs font-medium transition cursor-pointer whitespace-nowrap"
               >
-                Conectar e enviar
+                {sheetWriteError && !needsSheetWriteAuth ? 'Tentar enviar agora' : 'Conectar e enviar'}
               </button>
               <button
                 type="button"
@@ -1221,6 +1317,7 @@ export default function App() {
             onSyncToSheets={handleSyncToSheets}
             onImportFromSheets={handleImportFromSheets}
             isSyncing={isSheetsSyncing}
+            sheetWriteError={sheetWriteError}
             onDeduplicateRecords={handleDeduplicateRecords}
             onSeparateAtletas={handleSeparateAtletas}
           />
@@ -1264,6 +1361,7 @@ export default function App() {
         onSyncToSheets={handleSyncToSheets}
         onImportFromSheets={handleImportFromSheets}
         isSyncing={isSheetsSyncing}
+        sheetWriteError={sheetWriteError}
       />
 
       <NotificationCenter
