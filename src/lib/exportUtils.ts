@@ -1,3 +1,4 @@
+import * as XLSX from 'xlsx';
 import { CommissionRecord } from '../types';
 
 export const formatDateBr = (d?: string) => {
@@ -79,20 +80,34 @@ export const generateSheetsRows = (records: CommissionRecord[]) => {
 };
 
 /**
- * Generates Tab-Separated Values (TSV) to copy directly to clipboard.
- * When pasted into cell A1 of Google Sheets, all columns populate automatically!
- * Includes headers so pasting at cell A1 overwrites the entire table cleanly without duplicates.
+ * Copies text to clipboard with textarea + execCommand fallback so it works
+ * reliably on iOS Safari, iPadOS, and embedded preview iframes.
  */
-export const copyDataToClipboardForSheets = async (records: CommissionRecord[]): Promise<boolean> => {
+const copyTextToClipboard = async (text: string): Promise<boolean> => {
   try {
-    const rows = generateSheetsRows(records);
-    const tsvContent = [
-      GOOGLE_SHEETS_HEADERS.join('\t'),
-      ...rows.map(row => row.join('\t'))
-    ].join('\n');
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
 
-    await navigator.clipboard.writeText(tsvContent);
-    return true;
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
   } catch (err) {
     console.error('Erro ao copiar para área de transferência:', err);
     return false;
@@ -100,18 +115,56 @@ export const copyDataToClipboardForSheets = async (records: CommissionRecord[]):
 };
 
 /**
+ * Generates Tab-Separated Values (TSV) to copy directly to clipboard.
+ * When pasted into cell A1 of Google Sheets, all columns populate automatically!
+ * Includes headers so pasting at cell A1 overwrites the entire table cleanly without duplicates.
+ */
+export const copyDataToClipboardForSheets = async (records: CommissionRecord[]): Promise<boolean> => {
+  const rows = generateSheetsRows(records);
+  const tsvContent = [
+    GOOGLE_SHEETS_HEADERS.join('\t'),
+    ...rows.map(row => row.join('\t'))
+  ].join('\n');
+  return copyTextToClipboard(tsvContent);
+};
+
+/**
  * Copies ONLY data rows without headers (useful for appending rows at the end of a sheet)
  */
 export const copyRowsOnlyToClipboardForSheets = async (records: CommissionRecord[]): Promise<boolean> => {
-  try {
-    const rows = generateSheetsRows(records);
-    const tsvContent = rows.map(row => row.join('\t')).join('\n');
-    await navigator.clipboard.writeText(tsvContent);
-    return true;
-  } catch (err) {
-    console.error('Erro ao copiar para área de transferência:', err);
-    return false;
-  }
+  const rows = generateSheetsRows(records);
+  const tsvContent = rows.map(row => row.join('\t')).join('\n');
+  return copyTextToClipboard(tsvContent);
+};
+
+/**
+ * Downloads a clean .xlsx file compatible with Google Sheets & Excel
+ * containing ONLY the provided records in the exact master-sheet column order (A:K).
+ */
+export const downloadGoogleSheetsXlsx = (
+  records: CommissionRecord[],
+  filename: string = 'Lancamentos_Novos_MMB_Sports.xlsx',
+  includeHeaders: boolean = true
+) => {
+  const rows = generateSheetsRows(records);
+  const matrix = includeHeaders ? [GOOGLE_SHEETS_HEADERS, ...rows] : rows;
+  const worksheet = XLSX.utils.aoa_to_sheet(matrix);
+  worksheet['!cols'] = [
+    { wch: 13 }, // DATA
+    { wch: 15 }, // VALOR MMB
+    { wch: 24 }, // Clube
+    { wch: 24 }, // Atleta
+    { wch: 24 }, // Tipo de contrato
+    { wch: 15 }, // NF
+    { wch: 10 }, // Parcelas
+    { wch: 14 }, // Pagamento
+    { wch: 14 }, // PAGO OU NÃO
+    { wch: 16 }, // Data do contrato
+    { wch: 36 }, // OBS
+  ];
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, worksheet, 'Novos Lancamentos');
+  XLSX.writeFile(workbook, filename);
 };
 
 /**

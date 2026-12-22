@@ -15,6 +15,7 @@ import { GoogleSheetsModal } from './components/GoogleSheetsModal';
 import { NotificationCenter } from './components/NotificationCenter';
 import { RecordModal } from './components/RecordModal';
 import { DuplicateModal, DuplicateOptions } from './components/DuplicateModal';
+import { PendingPastePanel } from './components/PendingPastePanel';
 import { initialRecords } from './data/initialRecords';
 import { CommissionRecord, ContractAnalysisResult, AppNotification, EmailSettings, GoogleSheetSettings } from './types';
 import { CheckCircle2, FileSpreadsheet, RefreshCw, Trash2, LayoutDashboard } from 'lucide-react';
@@ -42,6 +43,7 @@ import {
 const STORAGE_KEY_RECORDS = 'app_commission_records_v1';
 const STORAGE_KEY_EMAIL = 'app_email_settings_v1';
 const STORAGE_KEY_SHEETS = 'app_sheets_settings_v1';
+const STORAGE_KEY_PENDING_PASTE = 'mbs_pending_paste_ids_v1';
 
 // Helpers for deduplication date & string normalization
 const normalizeDateISO = (d?: string): string => {
@@ -248,6 +250,63 @@ export default function App() {
   const [cloudStatus, setCloudStatus] = useState<'connecting' | 'synced' | 'error'>('connecting');
   const [needsSheetWriteAuth, setNeedsSheetWriteAuth] = useState(false);
   const [sheetWriteError, setSheetWriteError] = useState<string | null>(null);
+  const [pendingPasteIds, setPendingPasteIds] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_PENDING_PASTE);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed.filter((id): id is string => typeof id === 'string');
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return [];
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_PENDING_PASTE, JSON.stringify(pendingPasteIds));
+    } catch {
+      // ignore storage errors
+    }
+  }, [pendingPasteIds]);
+
+  const addRecordsToPendingPaste = useCallback((ids: string[]) => {
+    const validIds = ids.filter(Boolean);
+    if (!validIds.length) return;
+    setPendingPasteIds((prev) => {
+      const next = [...prev];
+      const existing = new Set(prev);
+      validIds.forEach((id) => {
+        if (!existing.has(id)) {
+          existing.add(id);
+          next.push(id);
+        }
+      });
+      return next;
+    });
+  }, []);
+
+  const removeFromPendingPaste = useCallback((id: string) => {
+    setPendingPasteIds((prev) => prev.filter((item) => item !== id));
+  }, []);
+
+  const clearPendingPaste = useCallback(() => {
+    setPendingPasteIds([]);
+  }, []);
+
+  const pendingPasteRecords = useMemo(() => {
+    if (!pendingPasteIds.length) return [];
+    const byId = new Map(records.map((r) => [r.id, r]));
+    return pendingPasteIds
+      .map((id) => byId.get(id))
+      .filter((rec): rec is CommissionRecord => Boolean(rec));
+  }, [pendingPasteIds, records]);
+
+  const hasSheetWriteCredentials = useCallback(() => {
+    const s = sheetSettingsRef.current;
+    return Boolean(s.webAppUrl || s.accessToken || getCachedAccessToken());
+  }, []);
 
   // Always-fresh refs to prevent stale closures in Firestore listeners & async Sheet polls
   const recordsRef = useRef<CommissionRecord[]>(records);
@@ -941,9 +1000,12 @@ export default function App() {
       showToast(totalParcelas > 1 ? `${totalParcelas} parcelas geradas na planilha!` : 'Novo contrato lido e preenchido!', 'success');
     }
 
-    // Always feed into Google Sheets on every contract inclusion
+    // Track only this newly extracted batch so user can copy/paste or download just these rows
+    addRecordsToPendingPaste(newRecordsCreated.map((r) => r.id));
+
+    // Only auto-push to Google Sheets when write credentials are configured
     sheetSyncEpochRef.current += 1;
-    if (sheetSettingsRef.current.autoSyncOnUpload !== false) {
+    if (sheetSettingsRef.current.autoSyncOnUpload !== false && hasSheetWriteCredentials()) {
       handleSyncToSheets(updatedRecords).catch((e) => console.warn('Sync Google Sheets notice:', e));
     }
   };
@@ -963,9 +1025,10 @@ export default function App() {
     if (propagate) {
       saveBatchRecordsToFirestore(updatedList).catch((err) => console.warn('Firestore update sync:', err));
     }
+    addRecordsToPendingPaste([updatedRecord.id]);
     showToast(`Comissão de ${updatedRecord.clienteNome || updatedRecord.clube || updatedRecord.atleta} atualizada.`);
     sheetSyncEpochRef.current += 1;
-    if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
+    if (hasSheetWriteCredentials()) {
       handleSyncToSheets(updatedList).catch((e) => console.warn('Sync notice:', e));
     }
   };
@@ -990,10 +1053,11 @@ export default function App() {
       console.warn('Firestore delete sync:', err);
       showToast('Erro ao excluir comissão da nuvem.', 'error');
     });
+    removeFromPendingPaste(targetId);
     setRecordToDelete(null);
     setIsRecordModalOpen(false);
     showToast(`Comissão (${targetName}) excluída com sucesso!`, 'info');
-    if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
+    if (hasSheetWriteCredentials()) {
       handleSyncToSheets(updatedList).catch((e) => console.warn('Sync delete notice:', e));
     }
   };
@@ -1022,8 +1086,9 @@ export default function App() {
       console.warn('Firestore modal save sync:', err);
       showToast('Erro ao salvar registro na nuvem.', 'error');
     });
+    addRecordsToPendingPaste([recordToSave.id]);
     sheetSyncEpochRef.current += 1;
-    if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
+    if (hasSheetWriteCredentials()) {
       handleSyncToSheets(updatedList).catch((e) => console.warn('Sync modal notice:', e));
     }
   };
@@ -1069,8 +1134,9 @@ export default function App() {
       console.warn('Firestore batch modal save sync:', err);
       showToast('Erro ao salvar parcelas na nuvem.', 'error');
     });
+    addRecordsToPendingPaste(recordsToSave.map((r) => r.id));
     sheetSyncEpochRef.current += 1;
-    if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
+    if (hasSheetWriteCredentials()) {
       handleSyncToSheets(updatedList).catch((e) => console.warn('Sync batch modal notice:', e));
     }
 
@@ -1142,8 +1208,9 @@ export default function App() {
       showToast('Erro ao salvar comissões duplicadas na nuvem.', 'error');
     });
 
+    addRecordsToPendingPaste(newDuplicatedRecords.map((r) => r.id));
     sheetSyncEpochRef.current += 1;
-    if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
+    if (hasSheetWriteCredentials()) {
       handleSyncToSheets(updatedList).catch((e) => console.warn('Sync duplicate batch notice:', e));
     }
 
@@ -1226,8 +1293,8 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Banner when App changes need Google Sheet Write Authorization or hit a real sync error */}
-        {(needsSheetWriteAuth || sheetWriteError) && (
+        {/* Banner only when user actively configured auto-sync and it hit a real error */}
+        {sheetWriteError && hasSheetWriteCredentials() && (
           <div className={`mb-6 px-4 py-3.5 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 border ${
             sheetWriteError && !needsSheetWriteAuth
               ? 'bg-rose-50 border-rose-200 text-rose-900'
@@ -1271,6 +1338,18 @@ export default function App() {
               userEmail={emailSettings.userEmail}
             />
 
+            {/* Batch ready to paste into the master Google Sheet (only shows when user added/edited entries) */}
+            <PendingPastePanel
+              records={pendingPasteRecords}
+              spreadsheetUrl={sheetSettings.spreadsheetUrl}
+              onRemoveFromBatch={removeFromPendingPaste}
+              onClearBatch={() => {
+                clearPendingPaste();
+                showToast('Lote de colagem limpo. Seus lançamentos continuam salvos no app.', 'info');
+              }}
+              onNotify={showToast}
+            />
+
             {/* Spreadsheet Table */}
             <SpreadsheetTable
               records={records}
@@ -1301,17 +1380,29 @@ export default function App() {
         )}
 
         {mainAppTab === 'sincronizacao' && (
-          <SyncView
-            records={records}
-            sheetSettings={sheetSettings}
-            onSaveSettings={handleUpdateSheetSettings}
-            onSyncToSheets={handleSyncToSheets}
-            onImportFromSheets={handleImportFromSheets}
-            isSyncing={isSheetsSyncing}
-            sheetWriteError={sheetWriteError}
-            onDeduplicateRecords={handleDeduplicateRecords}
-            onSeparateAtletas={handleSeparateAtletas}
-          />
+          <div className="space-y-6">
+            <PendingPastePanel
+              records={pendingPasteRecords}
+              spreadsheetUrl={sheetSettings.spreadsheetUrl}
+              onRemoveFromBatch={removeFromPendingPaste}
+              onClearBatch={() => {
+                clearPendingPaste();
+                showToast('Lote de colagem limpo. Seus lançamentos continuam salvos no app.', 'info');
+              }}
+              onNotify={showToast}
+            />
+            <SyncView
+              records={records}
+              sheetSettings={sheetSettings}
+              onSaveSettings={handleUpdateSheetSettings}
+              onSyncToSheets={handleSyncToSheets}
+              onImportFromSheets={handleImportFromSheets}
+              isSyncing={isSheetsSyncing}
+              sheetWriteError={sheetWriteError}
+              onDeduplicateRecords={handleDeduplicateRecords}
+              onSeparateAtletas={handleSeparateAtletas}
+            />
+          </div>
         )}
       </main>
 
