@@ -17,7 +17,7 @@ import { RecordModal } from './components/RecordModal';
 import { DuplicateModal, DuplicateOptions } from './components/DuplicateModal';
 import { initialRecords } from './data/initialRecords';
 import { CommissionRecord, ContractAnalysisResult, AppNotification, EmailSettings, GoogleSheetSettings } from './types';
-import { Sparkles, CheckCircle2, FileSpreadsheet, RefreshCw, Trash2, LayoutDashboard } from 'lucide-react';
+import { CheckCircle2, FileSpreadsheet, RefreshCw, Trash2, LayoutDashboard } from 'lucide-react';
 import { initAuth, getCachedAccessToken, clearCachedAccessToken, googleSignIn } from './lib/googleAuth';
 import { getRecordYear } from './utils/dateUtils';
 import { normalizeRecordsClubeAtleta, cleanClubeAndAtleta, propagateAthleteInfoToAllRecords } from './utils/athleteUtils';
@@ -951,6 +951,57 @@ export default function App() {
     }
   };
 
+  const handleSaveRecordsBatch = (recordsToSave: CommissionRecord[], propagateToAllMonths: boolean = true) => {
+    if (!recordsToSave.length) return;
+    if (recordsToSave.length === 1) {
+      handleSaveRecordModal(recordsToSave[0], propagateToAllMonths);
+      return;
+    }
+
+    const current = recordsRef.current;
+    const incomingById = new Map(recordsToSave.map((r) => [r.id, r]));
+    const updatedExisting = current.map((r) => incomingById.get(r.id) || r);
+    const existingIds = new Set(current.map((r) => r.id));
+    const newlyAdded = recordsToSave.filter((r) => !existingIds.has(r.id));
+
+    let updatedList = deduplicateRecords([...newlyAdded, ...updatedExisting]);
+
+    const firstRec = recordsToSave[0];
+    if (propagateToAllMonths && firstRec.atleta && firstRec.atleta !== '-') {
+      const { updatedRecords } = propagateAthleteInfoToAllRecords(firstRec, updatedList);
+      updatedList = updatedRecords;
+    }
+
+    const sortedDates = recordsToSave
+      .map((r) => r.dataVencimentoNF)
+      .filter(Boolean)
+      .sort();
+    const formatShortBr = (iso?: string) => {
+      if (!iso || !iso.includes('-')) return iso || '';
+      const [y, m, d] = iso.slice(0, 10).split('-');
+      return `${d}/${m}/${y}`;
+    };
+    const rangeLabel =
+      sortedDates.length >= 2
+        ? ` (${formatShortBr(sortedDates[0])} até ${formatShortBr(sortedDates[sortedDates.length - 1])})`
+        : '';
+
+    recordsRef.current = updatedList;
+    setRecords(updatedList);
+    saveBatchRecordsToFirestore(updatedList).catch((err) => {
+      console.warn('Firestore batch modal save sync:', err);
+      showToast('Erro ao salvar parcelas na nuvem.', 'error');
+    });
+    if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
+      handleSyncToSheets(updatedList).catch((e) => console.warn('Sync batch modal notice:', e));
+    }
+
+    showToast(
+      `✨ ${recordsToSave.length} parcelas salvas automaticamente${rangeLabel}!`,
+      'success'
+    );
+  };
+
   const handleDuplicateRecord = (recordToDuplicate: CommissionRecord) => {
     setIsRecordModalOpen(false);
     setDuplicateRecordTarget(recordToDuplicate);
@@ -1035,7 +1086,7 @@ export default function App() {
   const unreadNotifCount = notifications.filter(n => !n.lida).length;
 
   return (
-    <div className="min-h-screen bg-zinc-100 text-zinc-900 flex flex-col font-sans">
+    <div className="min-h-screen bg-[#f6f7f8] text-zinc-900 flex flex-col font-sans">
       {/* Top Bar Header */}
       <Header
         notifications={notifications}
@@ -1050,67 +1101,75 @@ export default function App() {
       />
 
       {/* Main Container */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6">
-        {/* Main App Division Navigation Tabs */}
-        <div className="flex items-center space-x-2 sm:space-x-3 border-b-4 border-zinc-900 mb-6 pb-3 overflow-x-auto">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        {/* Main App Navigation Tabs */}
+        <nav
+          aria-label="Seções principais"
+          className="flex items-center gap-6 border-b border-zinc-200 mb-6 overflow-x-auto no-scrollbar"
+        >
           <button
+            type="button"
             onClick={() => setMainAppTab('inclusao')}
-            className={`inline-flex items-center space-x-2 px-4 sm:px-6 py-3 font-black uppercase text-xs sm:text-sm tracking-wider border-3 border-zinc-900 transition cursor-pointer whitespace-nowrap ${
+            className={`inline-flex items-center gap-2 pb-3 -mb-px text-sm font-medium border-b-2 transition cursor-pointer whitespace-nowrap ${
               mainAppTab === 'inclusao'
-                ? 'bg-amber-400 text-zinc-950 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] translate-y-[-2px]'
-                : 'bg-white hover:bg-zinc-200 text-zinc-700 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]'
+                ? 'border-zinc-900 text-zinc-900'
+                : 'border-transparent text-zinc-500 hover:text-zinc-800 hover:border-zinc-300'
             }`}
           >
-            <FileSpreadsheet className="w-4 h-4 text-zinc-950 flex-shrink-0" />
-            <span>Inclusão (PDF) & Planilha</span>
+            <FileSpreadsheet className="w-4 h-4 flex-shrink-0" />
+            <span>Comissões</span>
           </button>
 
           <button
+            type="button"
             onClick={() => setMainAppTab('dashboard')}
-            className={`inline-flex items-center space-x-2 px-4 sm:px-6 py-3 font-black uppercase text-xs sm:text-sm tracking-wider border-3 border-zinc-900 transition cursor-pointer whitespace-nowrap ${
+            className={`inline-flex items-center gap-2 pb-3 -mb-px text-sm font-medium border-b-2 transition cursor-pointer whitespace-nowrap ${
               mainAppTab === 'dashboard'
-                ? 'bg-amber-400 text-zinc-950 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] translate-y-[-2px]'
-                : 'bg-white hover:bg-zinc-200 text-zinc-700 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]'
+                ? 'border-zinc-900 text-zinc-900'
+                : 'border-transparent text-zinc-500 hover:text-zinc-800 hover:border-zinc-300'
             }`}
           >
-            <LayoutDashboard className="w-4 h-4 text-zinc-950 flex-shrink-0" />
+            <LayoutDashboard className="w-4 h-4 flex-shrink-0" />
             <span>Dashboard</span>
           </button>
 
           <button
+            type="button"
             onClick={() => setMainAppTab('sincronizacao')}
-            className={`inline-flex items-center space-x-2 px-4 sm:px-6 py-3 font-black uppercase text-xs sm:text-sm tracking-wider border-3 border-zinc-900 transition cursor-pointer whitespace-nowrap ${
+            className={`inline-flex items-center gap-2 pb-3 -mb-px text-sm font-medium border-b-2 transition cursor-pointer whitespace-nowrap ${
               mainAppTab === 'sincronizacao'
-                ? 'bg-emerald-400 text-zinc-950 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] translate-y-[-2px]'
-                : 'bg-white hover:bg-zinc-200 text-zinc-700 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]'
+                ? 'border-zinc-900 text-zinc-900'
+                : 'border-transparent text-zinc-500 hover:text-zinc-800 hover:border-zinc-300'
             }`}
           >
-            <RefreshCw className="w-4 h-4 text-zinc-950 flex-shrink-0" />
+            <RefreshCw className="w-4 h-4 flex-shrink-0" />
             <span>Sincronização</span>
           </button>
-        </div>
+        </nav>
 
-        {/* Actionable Banner when App changes still need Google Sheet Write Authorization */}
+        {/* Subtle Banner when App changes need Google Sheet Write Authorization */}
         {needsSheetWriteAuth && (
-          <div className="mb-5 p-3.5 bg-amber-300 border-3 border-zinc-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="text-xs font-bold text-zinc-950">
-              <strong className="font-black uppercase block text-sm">Alterações salvas no App e Nuvem — falta gravar na Planilha Google:</strong>
-              Conecte sua conta Google ou configure a URL do Apps Script (sem popup no iPhone/iPad) para gravar automaticamente na planilha.
+          <div className="mb-6 px-4 py-3.5 bg-amber-50 border border-amber-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-sm text-amber-900">
+              <p className="font-medium">Alterações salvas na nuvem, aguardando envio para a planilha Google.</p>
+              <p className="text-xs text-amber-800/80 mt-0.5">
+                Conecte sua conta Google ou configure a URL do Apps Script para gravar automaticamente.
+              </p>
             </div>
             <div className="flex items-center gap-2 flex-shrink-0">
               <button
                 type="button"
                 onClick={() => handleSyncToSheets(undefined, true)}
-                className="px-3 py-2 bg-zinc-900 hover:bg-zinc-800 text-emerald-400 border-2 border-zinc-900 text-xs font-black uppercase tracking-wider cursor-pointer"
+                className="px-3.5 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-lg text-xs font-medium transition cursor-pointer whitespace-nowrap"
               >
-                Conectar Google & Enviar
+                Conectar e enviar
               </button>
               <button
                 type="button"
                 onClick={() => setIsSheetsModalOpen(true)}
-                className="px-3 py-2 bg-white hover:bg-zinc-100 text-zinc-950 border-2 border-zinc-900 text-xs font-black uppercase tracking-wider cursor-pointer"
+                className="px-3.5 py-2 bg-white hover:bg-zinc-50 text-zinc-700 border border-zinc-200 rounded-lg text-xs font-medium transition cursor-pointer whitespace-nowrap"
               >
-                Configurar 2 Vias
+                Configurar
               </button>
             </div>
           </div>
@@ -1118,7 +1177,7 @@ export default function App() {
 
         {mainAppTab === 'inclusao' && (
           <div className="space-y-6">
-            {/* Contract PDF Uploader with Gemini AI */}
+            {/* Contract PDF Uploader */}
             <ContractUploader
               onContractExtracted={handleContractExtracted}
               isProcessing={false}
@@ -1169,16 +1228,21 @@ export default function App() {
       </main>
 
       {/* Footer */}
-      <footer className="bg-white border-t-4 border-zinc-900 py-5 text-center text-xs font-bold uppercase tracking-wider text-zinc-900">
-        <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
-          <div className="flex items-center space-x-2">
-            <Sparkles className="w-4 h-4 text-zinc-900" />
-            <span className="font-black text-zinc-900">Márcio Bittencourt Sports</span>
-            <span>• Leitura de PDF com IA Gemini & Sincronização Google Sheets</span>
+      <footer className="bg-white border-t border-zinc-200 py-4 text-xs text-zinc-500">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="font-medium text-zinc-700">Márcio Bittencourt Sports</span>
+            <span className="text-zinc-300">·</span>
+            <span>Controle de comissões e notas fiscais</span>
           </div>
-          <div>
-            Link Planilha: <a href={sheetSettings.spreadsheetUrl} target="_blank" rel="noreferrer" className="text-zinc-950 font-black underline hover:text-emerald-600">Abrir no Google Sheets ↗</a>
-          </div>
+          <a
+            href={sheetSettings.spreadsheetUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="text-zinc-600 hover:text-zinc-900 font-medium transition"
+          >
+            Abrir Google Sheets ↗
+          </a>
         </div>
       </footer>
 
@@ -1215,6 +1279,7 @@ export default function App() {
         record={selectedRecord}
         allRecords={records}
         onSave={handleSaveRecordModal}
+        onSaveBatch={handleSaveRecordsBatch}
         onDelete={handleDeleteRecord}
         onDuplicate={handleDuplicateRecord}
       />
@@ -1229,45 +1294,62 @@ export default function App() {
 
       {/* Confirmation Modal for Deletion */}
       {recordToDelete && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white border-4 border-zinc-900 shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] max-w-md w-full p-6 space-y-4">
-            <div className="flex items-center space-x-3 text-rose-600">
-              <div className="p-2 bg-rose-100 border-2 border-zinc-900">
-                <Trash2 className="w-6 h-6 text-rose-600" />
+        <div className="fixed inset-0 bg-zinc-950/40 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">
+          <div className="bg-white border border-zinc-200 rounded-xl shadow-xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2 bg-rose-50 text-rose-600 rounded-lg flex-shrink-0">
+                <Trash2 className="w-5 h-5" />
               </div>
-              <h3 className="text-lg font-black uppercase text-zinc-900">Excluir Comissão</h3>
-            </div>
-            
-            <div className="space-y-2 text-xs font-bold text-zinc-800">
-              <p>
-                Tem certeza que deseja excluir esta comissão da planilha?
-              </p>
-              <div className="p-3 bg-zinc-100 border-2 border-zinc-900 font-mono text-[11px] space-y-1">
-                <div><strong>Clube / Cliente:</strong> {recordToDelete.clube || recordToDelete.clienteNome}</div>
-                <div><strong>Atleta:</strong> {recordToDelete.atleta || '-'}</div>
-                <div><strong>Valor MMB:</strong> R$ {(recordToDelete.valorComissao || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</div>
-                <div><strong>Parcela:</strong> {recordToDelete.parcelaAtual || 1}/{recordToDelete.totalParcelas || 1}</div>
+              <div>
+                <h3 className="text-base font-semibold text-zinc-900">Excluir comissão</h3>
+                <p className="text-sm text-zinc-500 mt-0.5">
+                  Tem certeza que deseja remover este registro da planilha?
+                </p>
               </div>
-              <p className="text-[11px] text-zinc-500 italic">
-                * Esta ação atualizará imediatamente a tabela local e o Google Sheets conectado.
-              </p>
             </div>
 
-            <div className="flex items-center justify-end space-x-3 pt-3 border-t-2 border-zinc-900">
+            <div className="p-3.5 bg-zinc-50 border border-zinc-200 rounded-lg text-xs text-zinc-700 space-y-1.5">
+              <div className="flex justify-between gap-4">
+                <span className="text-zinc-500">Clube / Cliente</span>
+                <span className="font-medium text-zinc-900 text-right">{recordToDelete.clube || recordToDelete.clienteNome}</span>
+              </div>
+              <div className="flex justify-between gap-4">
+                <span className="text-zinc-500">Atleta</span>
+                <span className="font-medium text-zinc-900 text-right">{recordToDelete.atleta || '-'}</span>
+              </div>
+              <div className="flex justify-between gap-4">
+                <span className="text-zinc-500">Valor MMB</span>
+                <span className="font-medium font-mono tabular-nums text-zinc-900">
+                  R$ {(recordToDelete.valorComissao || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                </span>
+              </div>
+              <div className="flex justify-between gap-4">
+                <span className="text-zinc-500">Parcela</span>
+                <span className="font-medium font-mono tabular-nums text-zinc-900">
+                  {recordToDelete.parcelaAtual || 1}/{recordToDelete.totalParcelas || 1}
+                </span>
+              </div>
+            </div>
+
+            <p className="text-xs text-zinc-500">
+              Esta ação atualiza imediatamente o aplicativo e o Google Sheets conectado.
+            </p>
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-zinc-100">
               <button
                 type="button"
                 onClick={() => setRecordToDelete(null)}
-                className="px-4 py-2 border-2 border-zinc-900 bg-zinc-200 hover:bg-zinc-300 text-zinc-900 text-xs font-black uppercase tracking-wider transition"
+                className="px-4 py-2 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-sm font-medium transition cursor-pointer"
               >
                 Cancelar
               </button>
               <button
                 type="button"
                 onClick={executeDeleteRecord}
-                className="inline-flex items-center space-x-1.5 px-4 py-2 border-2 border-zinc-900 bg-rose-500 hover:bg-rose-600 text-white text-xs font-black uppercase tracking-wider shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition active:translate-x-0.5 active:translate-y-0.5"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-sm font-medium transition cursor-pointer"
               >
-                <Trash2 className="w-4 h-4 text-white" />
-                <span>Sim, Excluir</span>
+                <Trash2 className="w-4 h-4" />
+                <span>Excluir</span>
               </button>
             </div>
           </div>
@@ -1276,8 +1358,16 @@ export default function App() {
 
       {/* Toast Notification */}
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 flex items-center space-x-2 px-4 py-3 bg-zinc-900 text-white border-2 border-zinc-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] text-xs font-black uppercase tracking-wider">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2.5 px-4 py-3 bg-zinc-900 text-white rounded-xl shadow-lg text-sm font-medium max-w-md">
+          <CheckCircle2
+            className={`w-4 h-4 flex-shrink-0 ${
+              toast.type === 'error'
+                ? 'text-rose-400'
+                : toast.type === 'info'
+                  ? 'text-zinc-400'
+                  : 'text-emerald-400'
+            }`}
+          />
           <span>{toast.message}</span>
         </div>
       )}

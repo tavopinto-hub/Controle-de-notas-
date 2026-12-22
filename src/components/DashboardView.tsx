@@ -1,35 +1,22 @@
 import React, { useMemo, useState } from 'react';
-import { 
-  Wallet, 
-  Clock, 
-  AlertTriangle, 
-  FileCheck, 
-  CheckCircle2, 
-  Building2, 
-  User, 
-  TrendingUp, 
-  PieChart as PieChartIcon, 
-  BarChart3, 
-  Calendar,
-  ArrowUpRight,
-  ShieldAlert,
-  FileText
+import {
+  AlertTriangle,
+  ArrowUpRight
 } from 'lucide-react';
-import { 
-  ResponsiveContainer, 
-  BarChart, 
-  Bar, 
-  XAxis, 
-  YAxis, 
-  Tooltip, 
-  CartesianGrid, 
-  PieChart, 
-  Pie, 
-  Cell, 
-  Legend 
+import {
+  ResponsiveContainer,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  Tooltip,
+  CartesianGrid,
+  PieChart,
+  Pie,
+  Cell
 } from 'recharts';
 import { CommissionRecord } from '../types';
-import { formatCurrency } from '../utils/excel';
+import { formatCurrency, formatDate } from '../utils/excel';
 import { getRecordYear, isPastDate } from '../utils/dateUtils';
 
 interface DashboardViewProps {
@@ -53,7 +40,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 }) => {
   const [selectedClubeFilter, setSelectedClubeFilter] = useState<string>('ALL');
 
-  // Filter records by selected year
   const yearRecords = useMemo(() => {
     return records.filter(rec => {
       if (selectedYear === 'ALL') return true;
@@ -61,7 +47,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     });
   }, [records, selectedYear]);
 
-  // Distinct club list for sub-filtering if desired
   const clubList = useMemo(() => {
     const setClubs = new Set<string>();
     yearRecords.forEach(r => {
@@ -71,13 +56,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return Array.from(setClubs).sort();
   }, [yearRecords]);
 
-  // Apply club sub-filter
   const filteredRecords = useMemo(() => {
     if (selectedClubeFilter === 'ALL') return yearRecords;
     return yearRecords.filter(r => (r.clube || r.clienteNome) === selectedClubeFilter);
   }, [yearRecords, selectedClubeFilter]);
 
-  // KPI Calculations
   const totalComissao = useMemo(() => {
     return filteredRecords.reduce((acc, r) => acc + (r.valorComissao || 0), 0);
   }, [filteredRecords]);
@@ -102,7 +85,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }, [filteredRecords]);
   const valorPagas = notasPagas.reduce((acc, r) => acc + (r.valorComissao || 0), 0);
 
-  // Monthly Breakdown Data for Bar Chart
   const monthlyData = useMemo(() => {
     const months = Array.from({ length: 12 }, (_, i) => ({
       monthIndex: i,
@@ -142,17 +124,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return months;
   }, [filteredRecords]);
 
-  // Status Distribution for Pie Chart
+  // Restrained, executive semantic chart palette
   const statusPieData = useMemo(() => {
     return [
-      { name: 'Pagas (Liquidadas)', value: valorPagas, count: notasPagas.length, color: '#10b981' },
-      { name: 'Emitidas (Aguardando)', value: valorEmitidasAguardando, count: notasEmitidasAguardando.length, color: '#38bdf8' },
-      { name: 'A Emitir no Prazo', value: valorAEmitir - valorForaDoPrazo, count: notasAEmitir.length - notasForaDoPrazo.length, color: '#f59e0b' },
-      { name: 'Não Emitidas (Atrasadas)', value: valorForaDoPrazo, count: notasForaDoPrazo.length, color: '#ef4444' }
+      { name: 'Pagas', value: valorPagas, count: notasPagas.length, color: '#0f766e' },
+      { name: 'Emitidas', value: valorEmitidasAguardando, count: notasEmitidasAguardando.length, color: '#64748b' },
+      { name: 'A emitir', value: Math.max(0, valorAEmitir - valorForaDoPrazo), count: Math.max(0, notasAEmitir.length - notasForaDoPrazo.length), color: '#d97706' },
+      { name: 'Atrasadas', value: valorForaDoPrazo, count: notasForaDoPrazo.length, color: '#be123c' }
     ].filter(item => item.value > 0);
   }, [valorPagas, notasPagas, valorEmitidasAguardando, notasEmitidasAguardando, valorAEmitir, notasAEmitir, valorForaDoPrazo, notasForaDoPrazo]);
 
-  // Contract Type Breakdown Data
   const tipoContratoData = useMemo(() => {
     const map = new Map<string, { name: string; total: number; count: number }>();
     filteredRecords.forEach(rec => {
@@ -160,7 +141,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       let key = 'Intermediação';
       if (/renova/i.test(rawTipo)) key = 'Renovação';
       else if (/empr[eé]stimo/i.test(rawTipo)) key = 'Empréstimo';
-      else if (/imagem/i.test(rawTipo)) key = 'Direitos de Imagem';
+      else if (/imagem/i.test(rawTipo)) key = 'Direitos de imagem';
       else if (/transfer/i.test(rawTipo)) key = 'Transferência';
       else if (/representa/i.test(rawTipo)) key = 'Representação';
 
@@ -173,7 +154,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return Array.from(map.values()).sort((a, b) => b.total - a.total);
   }, [filteredRecords]);
 
-  // Top Clubs Ranking
   const topClubs = useMemo(() => {
     const map = new Map<string, { clube: string; total: number; count: number }>();
     filteredRecords.forEach(r => {
@@ -189,7 +169,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       .slice(0, 5);
   }, [filteredRecords]);
 
-  // Top Athletes Ranking
   const topAthletes = useMemo(() => {
     const map = new Map<string, { atleta: string; clube: string; total: number; count: number }>();
     filteredRecords.forEach(r => {
@@ -208,7 +187,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       .slice(0, 5);
   }, [filteredRecords]);
 
-  // Upcoming NF Due Dates (Próximos Vencimentos)
   const upcomingRecords = useMemo(() => {
     return [...filteredRecords]
       .filter(r => r.statusNF !== 'Emitida' || r.statusPagamento !== 'Pago')
@@ -216,37 +194,38 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       .slice(0, 8);
   }, [filteredRecords]);
 
+  const tooltipStyle = {
+    backgroundColor: '#ffffff',
+    border: '1px solid #e4e4e7',
+    borderRadius: '8px',
+    boxShadow: '0 4px 12px -2px rgba(0, 0, 0, 0.08)',
+    fontSize: '12px',
+    color: '#18181b'
+  };
+
   return (
     <div className="space-y-6">
-      {/* Year & Club Filter Header Bar */}
-      <div className="bg-zinc-900 text-white p-4 border-3 border-zinc-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-        <div className="flex items-center space-x-3">
-          <div className="p-2.5 bg-amber-400 text-zinc-950 border-2 border-zinc-900 font-black">
-            <BarChart3 className="w-5 h-5" />
-          </div>
-          <div>
-            <h2 className="text-base sm:text-lg font-black uppercase tracking-tight text-amber-400">
-              Dashboard Financeiro & Análise de Comissões
-            </h2>
-            <p className="text-[11px] sm:text-xs font-semibold text-zinc-300">
-              Métricas executivas, faturamento mensal, ranking de clubes/atletas e alertas de notas fiscais.
-            </p>
-          </div>
+      {/* Calm Header & Filters */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-xl font-semibold tracking-tight text-zinc-900">
+            Visão financeira
+          </h2>
+          <p className="text-sm text-zinc-500 mt-0.5">
+            Resumo de comissões, notas fiscais e vencimentos prioritários.
+          </p>
         </div>
 
-        {/* Filter selectors */}
-        <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
-          {/* Year selector buttons */}
-          <div className="flex items-center space-x-1 flex-wrap gap-1">
-            <span className="text-[10px] font-black uppercase tracking-wider text-zinc-400 mr-1">
-              Ano:
-            </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Year Segmented Control */}
+          <div className="inline-flex items-center p-0.5 bg-zinc-200/60 rounded-lg border border-zinc-200/80">
             <button
+              type="button"
               onClick={() => onSelectYear('ALL')}
-              className={`px-3 py-1.5 text-xs font-black uppercase border-2 border-zinc-900 transition cursor-pointer ${
+              className={`px-3 h-8 rounded-md text-xs font-medium transition cursor-pointer ${
                 selectedYear === 'ALL'
-                  ? 'bg-amber-400 text-zinc-950 shadow-[2px_2px_0px_0px_rgba(255,255,255,0.3)]'
-                  : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300'
+                  ? 'bg-white text-zinc-900 shadow-xs'
+                  : 'text-zinc-600 hover:text-zinc-900'
               }`}
             >
               Todos
@@ -254,11 +233,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {availableYears.map(yr => (
               <button
                 key={yr}
+                type="button"
                 onClick={() => onSelectYear(yr)}
-                className={`px-3 py-1.5 text-xs font-black uppercase font-mono border-2 border-zinc-900 transition cursor-pointer ${
+                className={`px-3 h-8 rounded-md text-xs font-mono font-medium transition cursor-pointer ${
                   selectedYear === yr
-                    ? 'bg-amber-400 text-zinc-950 shadow-[2px_2px_0px_0px_rgba(255,255,255,0.3)]'
-                    : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300'
+                    ? 'bg-white text-zinc-900 shadow-xs'
+                    : 'text-zinc-600 hover:text-zinc-900'
                 }`}
               >
                 {yr}
@@ -266,462 +246,409 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             ))}
           </div>
 
-          {/* Optional Club filter dropdown */}
           {clubList.length > 0 && (
-            <div className="flex items-center space-x-1 ml-auto md:ml-2">
-              <span className="text-[10px] font-black uppercase tracking-wider text-zinc-400">
-                Clube:
-              </span>
-              <select
-                value={selectedClubeFilter}
-                onChange={(e) => setSelectedClubeFilter(e.target.value)}
-                className="bg-zinc-800 text-amber-300 text-xs font-bold px-2 py-1.5 border-2 border-zinc-900 focus:outline-none cursor-pointer max-w-[160px]"
-              >
-                <option value="ALL">Todos os Clubes</option>
-                {clubList.map(clube => (
-                  <option key={clube} value={clube}>{clube}</option>
-                ))}
-              </select>
-            </div>
+            <select
+              value={selectedClubeFilter}
+              onChange={(e) => setSelectedClubeFilter(e.target.value)}
+              className="h-9 px-3 bg-white border border-zinc-200 rounded-lg text-xs font-medium text-zinc-700 focus:outline-none focus:border-zinc-400 cursor-pointer max-w-[190px]"
+            >
+              <option value="ALL">Todos os clubes</option>
+              {clubList.map(clube => (
+                <option key={clube} value={clube}>{clube}</option>
+              ))}
+            </select>
           )}
         </div>
       </div>
 
-      {/* KPI Stats Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
-        {/* Card 1: Total em Comissões */}
-        <div 
+      {/* KPI Row - Clean White Surfaces */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        <button
+          type="button"
           onClick={() => onNavigateToTable('all')}
-          className="p-4 bg-white border-3 border-zinc-900 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:bg-zinc-50 transition cursor-pointer group"
+          className="text-left p-5 bg-white border border-zinc-200 rounded-xl shadow-xs hover:border-zinc-300 transition cursor-pointer group"
         >
-          <div className="flex items-start justify-between">
-            <div>
-              <span className="text-[10px] font-black uppercase tracking-widest text-zinc-500">
-                Total em Comissões
-              </span>
-              <p className="text-xl sm:text-2xl font-black font-mono tracking-tight text-zinc-900 mt-1 italic">
-                {formatCurrency(totalComissao)}
-              </p>
-              <p className="text-[11px] font-bold text-zinc-600 mt-1 uppercase flex items-center gap-1">
-                <span>{filteredRecords.length} parcelas</span>
-                <ArrowUpRight className="w-3 h-3 text-zinc-400 group-hover:text-zinc-900 transition" />
-              </p>
-            </div>
-            <div className="p-2.5 bg-zinc-900 text-white border-2 border-zinc-900 flex-shrink-0">
-              <Wallet className="w-4 h-4" />
-            </div>
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-zinc-500">Total em comissões</span>
+            <ArrowUpRight className="w-3.5 h-3.5 text-zinc-300 group-hover:text-zinc-600 transition" />
           </div>
-        </div>
+          <p className="text-xl font-semibold font-mono tabular-nums tracking-tight text-zinc-900 mt-2">
+            {formatCurrency(totalComissao)}
+          </p>
+          <p className="text-xs text-zinc-500 mt-1 tabular-nums">
+            {filteredRecords.length} parcelas
+          </p>
+        </button>
 
-        {/* Card 2: Notas a Emitir */}
-        <div 
+        <button
+          type="button"
           onClick={() => onNavigateToTable('nao_emitida')}
-          className="p-4 bg-amber-100/90 border-3 border-zinc-900 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:bg-amber-100 transition cursor-pointer group"
+          className="text-left p-5 bg-white border border-zinc-200 rounded-xl shadow-xs hover:border-zinc-300 transition cursor-pointer group"
         >
-          <div className="flex items-start justify-between">
-            <div>
-              <span className="text-[10px] font-black uppercase tracking-widest text-amber-950">
-                Notas a Emitir
-              </span>
-              <p className="text-xl sm:text-2xl font-black font-mono tracking-tight text-amber-950 mt-1 italic">
-                {formatCurrency(valorAEmitir)}
-              </p>
-              <p className="text-[11px] font-black text-amber-900 mt-1 uppercase flex items-center gap-1">
-                <span>{notasAEmitir.length} NFs pendentes</span>
-                <ArrowUpRight className="w-3 h-3 text-amber-700 group-hover:text-amber-950 transition" />
-              </p>
-            </div>
-            <div className="p-2.5 bg-amber-400 text-zinc-950 border-2 border-zinc-900 flex-shrink-0">
-              <Clock className="w-4 h-4" />
-            </div>
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-zinc-500">Notas a emitir</span>
+            <ArrowUpRight className="w-3.5 h-3.5 text-zinc-300 group-hover:text-zinc-600 transition" />
           </div>
-        </div>
+          <p className="text-xl font-semibold font-mono tabular-nums tracking-tight text-zinc-900 mt-2">
+            {formatCurrency(valorAEmitir)}
+          </p>
+          <p className="text-xs text-amber-700 font-medium mt-1 tabular-nums">
+            {notasAEmitir.length} pendentes
+          </p>
+        </button>
 
-        {/* Card 3: Fora do Prazo */}
-        <div 
+        <button
+          type="button"
           onClick={() => onNavigateToTable('fora_prazo')}
-          className="p-4 bg-red-100/90 border-3 border-zinc-900 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:bg-red-200 transition cursor-pointer group"
+          className="text-left p-5 bg-white border border-zinc-200 rounded-xl shadow-xs hover:border-zinc-300 transition cursor-pointer group"
         >
-          <div className="flex items-start justify-between">
-            <div>
-              <span className="text-[10px] font-black uppercase tracking-widest text-red-950">
-                Fora do Prazo (Atrasadas)
-              </span>
-              <p className="text-xl sm:text-2xl font-black font-mono tracking-tight text-red-950 mt-1 italic">
-                {formatCurrency(valorForaDoPrazo)}
-              </p>
-              <div className="flex items-center space-x-1 mt-1">
-                <span className="bg-red-600 text-white font-black text-[9px] uppercase px-1.5 py-0.5 border border-zinc-900">
-                  {notasForaDoPrazo.length} ATRASADAS
-                </span>
-              </div>
-            </div>
-            <div className="p-2.5 bg-red-600 text-white border-2 border-zinc-900 flex-shrink-0">
-              <AlertTriangle className="w-4 h-4 animate-pulse" />
-            </div>
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-zinc-500">Fora do prazo</span>
+            <ArrowUpRight className="w-3.5 h-3.5 text-zinc-300 group-hover:text-zinc-600 transition" />
           </div>
-        </div>
+          <p className={`text-xl font-semibold font-mono tabular-nums tracking-tight mt-2 ${
+            notasForaDoPrazo.length > 0 ? 'text-rose-700' : 'text-zinc-900'
+          }`}>
+            {formatCurrency(valorForaDoPrazo)}
+          </p>
+          <p className={`text-xs font-medium mt-1 tabular-nums ${
+            notasForaDoPrazo.length > 0 ? 'text-rose-700' : 'text-zinc-500'
+          }`}>
+            {notasForaDoPrazo.length} atrasadas
+          </p>
+        </button>
 
-        {/* Card 4: Emitidas (Aguardando Pgto) */}
-        <div 
+        <button
+          type="button"
           onClick={() => onNavigateToTable('emitida')}
-          className="p-4 bg-sky-100/90 border-3 border-zinc-900 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:bg-sky-100 transition cursor-pointer group"
+          className="text-left p-5 bg-white border border-zinc-200 rounded-xl shadow-xs hover:border-zinc-300 transition cursor-pointer group"
         >
-          <div className="flex items-start justify-between">
-            <div>
-              <span className="text-[10px] font-black uppercase tracking-widest text-sky-950">
-                Emitidas (Faturadas)
-              </span>
-              <p className="text-xl sm:text-2xl font-black font-mono tracking-tight text-sky-950 mt-1 italic">
-                {formatCurrency(valorEmitidasAguardando)}
-              </p>
-              <p className="text-[11px] font-bold text-sky-900 mt-1 uppercase flex items-center gap-1">
-                <span>{notasEmitidasAguardando.length} aguardando pgto</span>
-                <ArrowUpRight className="w-3 h-3 text-sky-700 group-hover:text-sky-950 transition" />
-              </p>
-            </div>
-            <div className="p-2.5 bg-sky-400 text-zinc-950 border-2 border-zinc-900 flex-shrink-0">
-              <FileCheck className="w-4 h-4" />
-            </div>
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-zinc-500">Emitidas</span>
+            <ArrowUpRight className="w-3.5 h-3.5 text-zinc-300 group-hover:text-zinc-600 transition" />
           </div>
-        </div>
+          <p className="text-xl font-semibold font-mono tabular-nums tracking-tight text-zinc-900 mt-2">
+            {formatCurrency(valorEmitidasAguardando)}
+          </p>
+          <p className="text-xs text-zinc-500 mt-1 tabular-nums">
+            {notasEmitidasAguardando.length} aguardando pagamento
+          </p>
+        </button>
 
-        {/* Card 5: Pagas / Liquidadas */}
-        <div 
+        <button
+          type="button"
           onClick={() => onNavigateToTable('pago')}
-          className="p-4 bg-emerald-100/90 border-3 border-zinc-900 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] hover:bg-emerald-100 transition cursor-pointer group"
+          className="text-left p-5 bg-white border border-zinc-200 rounded-xl shadow-xs hover:border-zinc-300 transition cursor-pointer group"
         >
-          <div className="flex items-start justify-between">
-            <div>
-              <span className="text-[10px] font-black uppercase tracking-widest text-emerald-950">
-                Comissões Pagas
-              </span>
-              <p className="text-xl sm:text-2xl font-black font-mono tracking-tight text-emerald-950 mt-1 italic">
-                {formatCurrency(valorPagas)}
-              </p>
-              <p className="text-[11px] font-black text-emerald-900 mt-1 uppercase flex items-center gap-1">
-                <span>{notasPagas.length} quitadas</span>
-                <ArrowUpRight className="w-3 h-3 text-emerald-700 group-hover:text-emerald-950 transition" />
-              </p>
-            </div>
-            <div className="p-2.5 bg-emerald-500 text-white border-2 border-zinc-900 flex-shrink-0">
-              <CheckCircle2 className="w-4 h-4" />
-            </div>
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-zinc-500">Recebidas</span>
+            <ArrowUpRight className="w-3.5 h-3.5 text-zinc-300 group-hover:text-zinc-600 transition" />
           </div>
-        </div>
+          <p className="text-xl font-semibold font-mono tabular-nums tracking-tight text-zinc-900 mt-2">
+            {formatCurrency(valorPagas)}
+          </p>
+          <p className="text-xs text-emerald-700 font-medium mt-1 tabular-nums">
+            {notasPagas.length} quitadas
+          </p>
+        </button>
       </div>
 
       {/* Charts Row */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Main Bar Chart: Monthly Evolution */}
-        <div className="lg:col-span-2 bg-white p-5 border-3 border-zinc-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] space-y-4">
-          <div className="flex items-center justify-between border-b-2 border-zinc-900 pb-3">
-            <div className="flex items-center space-x-2">
-              <TrendingUp className="w-5 h-5 text-zinc-900" />
-              <h3 className="font-black text-sm uppercase tracking-wide text-zinc-900">
-                Evolução Mensal de Comissões ({selectedYear === 'ALL' ? 'Todos os Anos' : selectedYear})
+        {/* Bar Chart */}
+        <div className="lg:col-span-2 bg-white p-5 border border-zinc-200 rounded-xl shadow-xs">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
+            <div>
+              <h3 className="text-sm font-semibold text-zinc-900">
+                Evolução mensal ({selectedYear === 'ALL' ? 'todos os anos' : selectedYear})
               </h3>
+              <p className="text-xs text-zinc-500 mt-0.5">
+                Valores pagos e pendentes por mês de vencimento
+              </p>
             </div>
-            <span className="text-[10px] font-black uppercase bg-amber-400 text-zinc-950 px-2 py-0.5 border border-zinc-900">
-              Valores por Mês de Vencimento
-            </span>
+            <div className="flex items-center gap-4 text-xs text-zinc-500">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-[#0f766e]" />
+                <span>Pago</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-[#cbd5e1]" />
+                <span>Pendente</span>
+              </span>
+            </div>
           </div>
 
-          <div className="h-72 w-full pt-2">
+          <div className="h-72 w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={monthlyData} margin={{ top: 10, right: 10, left: -15, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" />
-                <XAxis dataKey="monthName" tick={{ fontSize: 11, fontWeight: 700, fill: '#18181b' }} />
-                <YAxis 
-                  tick={{ fontSize: 10, fontWeight: 600, fill: '#52525b' }} 
-                  tickFormatter={(val) => val >= 1000 ? `R$${(val / 1000).toFixed(0)}k` : `R$${val}`}
+              <BarChart data={monthlyData} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
+                <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="#f1f5f9" />
+                <XAxis
+                  dataKey="monthName"
+                  axisLine={false}
+                  tickLine={false}
+                  tick={{ fontSize: 11, fill: '#71717a' }}
                 />
-                <Tooltip 
+                <YAxis
+                  axisLine={false}
+                  tickLine={false}
+                  tick={{ fontSize: 11, fill: '#71717a' }}
+                  tickFormatter={(val) => val >= 1000 ? `${(val / 1000).toFixed(0)}k` : `${val}`}
+                />
+                <Tooltip
                   formatter={(val: any) => [formatCurrency(Number(val)), '']}
-                  labelFormatter={(label) => `Mês: ${label}`}
-                  contentStyle={{
-                    backgroundColor: '#18181b',
-                    color: '#ffffff',
-                    border: '2px solid #18181b',
-                    borderRadius: '0px',
-                    fontWeight: 'bold',
-                    fontSize: '12px'
-                  }}
+                  labelFormatter={(label) => `${label}`}
+                  contentStyle={tooltipStyle}
+                  cursor={{ fill: '#f8fafc' }}
                 />
-                <Legend wrapperStyle={{ paddingTop: '10px', fontSize: '12px', fontWeight: 'bold' }} />
-                <Bar dataKey="pago" name="Comissão Paga (R$)" fill="#10b981" stroke="#18181b" strokeWidth={1} />
-                <Bar dataKey="pendente" name="A Emitir / Pendente (R$)" fill="#f59e0b" stroke="#18181b" strokeWidth={1} />
+                <Bar dataKey="pago" name="Pago" fill="#0f766e" radius={[4, 4, 0, 0]} maxBarSize={28} />
+                <Bar dataKey="pendente" name="Pendente" fill="#cbd5e1" radius={[4, 4, 0, 0]} maxBarSize={28} />
               </BarChart>
             </ResponsiveContainer>
           </div>
         </div>
 
-        {/* Pie Chart: Status Distribution */}
-        <div className="bg-white p-5 border-3 border-zinc-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] space-y-4">
-          <div className="flex items-center justify-between border-b-2 border-zinc-900 pb-3">
-            <div className="flex items-center space-x-2">
-              <PieChartIcon className="w-5 h-5 text-zinc-900" />
-              <h3 className="font-black text-sm uppercase tracking-wide text-zinc-900">
-                Distribuição de Status
-              </h3>
-            </div>
-            <span className="text-[10px] font-black uppercase bg-zinc-200 text-zinc-900 px-2 py-0.5 border border-zinc-900">
-              Proporção
-            </span>
+        {/* Pie Chart */}
+        <div className="bg-white p-5 border border-zinc-200 rounded-xl shadow-xs flex flex-col">
+          <div className="mb-4">
+            <h3 className="text-sm font-semibold text-zinc-900">
+              Distribuição por status
+            </h3>
+            <p className="text-xs text-zinc-500 mt-0.5">
+              Proporção financeira atual
+            </p>
           </div>
 
           {statusPieData.length > 0 ? (
-            <div className="h-72 w-full flex flex-col justify-between">
-              <ResponsiveContainer width="100%" height="70%">
-                <PieChart>
-                  <Pie
-                    data={statusPieData}
-                    cx="50%"
-                    cy="50%"
-                    innerRadius={50}
-                    outerRadius={80}
-                    paddingAngle={3}
-                    dataKey="value"
-                  >
-                    {statusPieData.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={entry.color} stroke="#18181b" strokeWidth={2} />
-                    ))}
-                  </Pie>
-                  <Tooltip 
-                    formatter={(val: any) => [formatCurrency(Number(val)), 'Valor']}
-                    contentStyle={{
-                      backgroundColor: '#18181b',
-                      color: '#ffffff',
-                      border: '2px solid #18181b',
-                      fontSize: '11px',
-                      fontWeight: 'bold'
-                    }}
-                  />
-                </PieChart>
-              </ResponsiveContainer>
+            <div className="flex-1 flex flex-col justify-between min-h-[260px]">
+              <div className="h-48">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={statusPieData}
+                      cx="50%"
+                      cy="50%"
+                      innerRadius={52}
+                      outerRadius={78}
+                      paddingAngle={2}
+                      dataKey="value"
+                      stroke="none"
+                    >
+                      {statusPieData.map((entry, index) => (
+                        <Cell key={`cell-${index}`} fill={entry.color} />
+                      ))}
+                    </Pie>
+                    <Tooltip
+                      formatter={(val: any) => [formatCurrency(Number(val)), 'Valor']}
+                      contentStyle={tooltipStyle}
+                    />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
 
-              <div className="grid grid-cols-2 gap-2 text-[10px] font-black uppercase pt-2 border-t border-zinc-200">
+              <div className="space-y-2 pt-3 border-t border-zinc-100">
                 {statusPieData.map(item => (
-                  <div key={item.name} className="flex items-center space-x-1.5 truncate">
-                    <span className="w-2.5 h-2.5 border border-zinc-900 flex-shrink-0" style={{ backgroundColor: item.color }}></span>
-                    <span className="truncate text-zinc-800">{item.name} ({item.count})</span>
+                  <div key={item.name} className="flex items-center justify-between text-xs">
+                    <span className="inline-flex items-center gap-2 text-zinc-600">
+                      <span className="w-2.5 h-2.5 rounded-xs flex-shrink-0" style={{ backgroundColor: item.color }} />
+                      <span>{item.name}</span>
+                      <span className="text-zinc-400 font-mono tabular-nums">({item.count})</span>
+                    </span>
+                    <span className="font-mono tabular-nums font-medium text-zinc-900">
+                      {formatCurrency(item.value)}
+                    </span>
                   </div>
                 ))}
               </div>
             </div>
           ) : (
-            <div className="h-72 flex items-center justify-center text-xs font-bold text-zinc-500 uppercase">
-              Nenhum dado disponível no filtro selecionado.
+            <div className="flex-1 flex items-center justify-center text-sm text-zinc-400 py-12">
+              Sem dados no filtro atual.
             </div>
           )}
         </div>
       </div>
 
-      {/* Rankings Section: Top Clubes & Top Atletas */}
+      {/* Rankings Row */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {/* Top 5 Clubes */}
-        <div className="bg-white p-5 border-3 border-zinc-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] space-y-4">
-          <div className="flex items-center justify-between border-b-2 border-zinc-900 pb-3">
-            <div className="flex items-center space-x-2">
-              <Building2 className="w-5 h-5 text-amber-500" />
-              <h3 className="font-black text-sm uppercase tracking-wide text-zinc-900">
-                Top 5 Clubes por Comissões
-              </h3>
-            </div>
-            <span className="text-[10px] font-black uppercase bg-amber-100 text-amber-900 px-2 py-0.5 border border-zinc-900">
-              Ranking
-            </span>
+        <div className="bg-white p-5 border border-zinc-200 rounded-xl shadow-xs">
+          <div className="mb-4">
+            <h3 className="text-sm font-semibold text-zinc-900">Principais clubes</h3>
+            <p className="text-xs text-zinc-500 mt-0.5">Top 5 por volume de comissões</p>
           </div>
 
-          <div className="space-y-3">
+          <div className="divide-y divide-zinc-100">
             {topClubs.length > 0 ? (
               topClubs.map((club, idx) => {
-                const percent = totalComissao > 0 ? ((club.total / totalComissao) * 100).toFixed(1) : '0';
+                const percent = totalComissao > 0 ? ((club.total / totalComissao) * 100).toFixed(0) : '0';
                 return (
-                  <div key={club.clube} className="p-2.5 bg-zinc-50 border-2 border-zinc-900 flex items-center justify-between gap-2">
-                    <div className="flex items-center space-x-2.5 min-w-0">
-                      <span className="w-6 h-6 bg-zinc-900 text-amber-400 font-black text-xs flex items-center justify-center border border-zinc-900 flex-shrink-0">
+                  <div key={club.clube} className="py-2.5 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="text-xs font-mono tabular-nums text-zinc-400 w-4">
                         {idx + 1}
                       </span>
                       <div className="min-w-0">
-                        <p className="font-black text-xs uppercase text-zinc-900 truncate">
-                          {club.clube}
-                        </p>
-                        <p className="text-[10px] font-bold text-zinc-500 uppercase">
-                          {club.count} contrato(s) • {percent}% do total
+                        <p className="text-sm font-medium text-zinc-900 truncate">{club.clube}</p>
+                        <p className="text-[11px] text-zinc-400 tabular-nums">
+                          {club.count} parcela(s) · {percent}%
                         </p>
                       </div>
                     </div>
-                    <span className="font-black font-mono text-xs text-emerald-700 whitespace-nowrap">
+                    <span className="font-mono tabular-nums text-xs font-semibold text-zinc-900 whitespace-nowrap">
                       {formatCurrency(club.total)}
                     </span>
                   </div>
                 );
               })
             ) : (
-              <p className="text-xs font-bold text-zinc-500 text-center py-4">Nenhum clube encontrado.</p>
+              <p className="text-xs text-zinc-400 text-center py-6">Nenhum clube encontrado.</p>
             )}
           </div>
         </div>
 
-        {/* Top 5 Atletas Representados */}
-        <div className="bg-white p-5 border-3 border-zinc-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] space-y-4">
-          <div className="flex items-center justify-between border-b-2 border-zinc-900 pb-3">
-            <div className="flex items-center space-x-2">
-              <User className="w-5 h-5 text-sky-600" />
-              <h3 className="font-black text-sm uppercase tracking-wide text-zinc-900">
-                Top 5 Atletas Representados
-              </h3>
-            </div>
-            <span className="text-[10px] font-black uppercase bg-sky-100 text-sky-900 px-2 py-0.5 border border-zinc-900">
-              Atletas
-            </span>
+        {/* Top 5 Atletas */}
+        <div className="bg-white p-5 border border-zinc-200 rounded-xl shadow-xs">
+          <div className="mb-4">
+            <h3 className="text-sm font-semibold text-zinc-900">Principais atletas</h3>
+            <p className="text-xs text-zinc-500 mt-0.5">Top 5 por volume gerado</p>
           </div>
 
-          <div className="space-y-3">
+          <div className="divide-y divide-zinc-100">
             {topAthletes.length > 0 ? (
               topAthletes.map((ath, idx) => (
-                <div key={ath.atleta} className="p-2.5 bg-zinc-50 border-2 border-zinc-900 flex items-center justify-between gap-2">
-                  <div className="flex items-center space-x-2.5 min-w-0">
-                    <span className="w-6 h-6 bg-sky-600 text-white font-black text-xs flex items-center justify-center border border-zinc-900 flex-shrink-0">
+                <div key={ath.atleta} className="py-2.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="text-xs font-mono tabular-nums text-zinc-400 w-4">
                       {idx + 1}
                     </span>
                     <div className="min-w-0">
-                      <p className="font-black text-xs uppercase text-zinc-900 truncate">
-                        {ath.atleta}
-                      </p>
-                      <p className="text-[10px] font-bold text-zinc-500 uppercase truncate">
-                        {ath.clube}
-                      </p>
+                      <p className="text-sm font-medium text-zinc-900 truncate">{ath.atleta}</p>
+                      <p className="text-[11px] text-zinc-400 truncate">{ath.clube}</p>
                     </div>
                   </div>
-                  <span className="font-black font-mono text-xs text-sky-900 whitespace-nowrap">
+                  <span className="font-mono tabular-nums text-xs font-semibold text-zinc-900 whitespace-nowrap">
                     {formatCurrency(ath.total)}
                   </span>
                 </div>
               ))
             ) : (
-              <p className="text-xs font-bold text-zinc-500 text-center py-4">Nenhum atleta destacado.</p>
+              <p className="text-xs text-zinc-400 text-center py-6">Nenhum atleta destacado.</p>
             )}
           </div>
         </div>
 
-        {/* Tipos de Contrato */}
-        <div className="bg-white p-5 border-3 border-zinc-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] space-y-4">
-          <div className="flex items-center justify-between border-b-2 border-zinc-900 pb-3">
-            <div className="flex items-center space-x-2">
-              <FileText className="w-5 h-5 text-emerald-600" />
-              <h3 className="font-black text-sm uppercase tracking-wide text-zinc-900">
-                Volume por Tipo de Contrato
-              </h3>
-            </div>
-            <span className="text-[10px] font-black uppercase bg-emerald-100 text-emerald-900 px-2 py-0.5 border border-zinc-900">
-              Categorias
-            </span>
+        {/* Volume por Tipo */}
+        <div className="bg-white p-5 border border-zinc-200 rounded-xl shadow-xs">
+          <div className="mb-4">
+            <h3 className="text-sm font-semibold text-zinc-900">Por tipo de contrato</h3>
+            <p className="text-xs text-zinc-500 mt-0.5">Distribuição por categoria</p>
           </div>
 
-          <div className="space-y-3">
+          <div className="space-y-3.5">
             {tipoContratoData.length > 0 ? (
               tipoContratoData.map((tipo) => {
                 const percent = totalComissao > 0 ? Math.round((tipo.total / totalComissao) * 100) : 0;
                 return (
-                  <div key={tipo.name} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs font-black uppercase">
-                      <span className="text-zinc-800">{tipo.name} ({tipo.count})</span>
-                      <span className="font-mono text-zinc-900">{formatCurrency(tipo.total)} ({percent}%)</span>
+                  <div key={tipo.name} className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs gap-2">
+                      <span className="text-zinc-700 font-medium truncate">
+                        {tipo.name} <span className="text-zinc-400 font-normal">({tipo.count})</span>
+                      </span>
+                      <span className="font-mono tabular-nums text-zinc-900 whitespace-nowrap">
+                        {formatCurrency(tipo.total)} <span className="text-zinc-400">({percent}%)</span>
+                      </span>
                     </div>
-                    <div className="w-full bg-zinc-200 h-2.5 border border-zinc-900 overflow-hidden">
-                      <div 
-                        className="bg-zinc-900 h-full transition-all" 
-                        style={{ width: `${Math.min(100, Math.max(5, percent))}%` }}
+                    <div className="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
+                      <div
+                        className="bg-zinc-800 h-full rounded-full transition-all"
+                        style={{ width: `${Math.min(100, Math.max(4, percent))}%` }}
                       />
                     </div>
                   </div>
                 );
               })
             ) : (
-              <p className="text-xs font-bold text-zinc-500 text-center py-4">Nenhum dado por categoria.</p>
+              <p className="text-xs text-zinc-400 text-center py-6">Nenhum dado por categoria.</p>
             )}
           </div>
         </div>
       </div>
 
-      {/* Próximas NFs e Atrasos em Destaque */}
-      <div className="bg-white p-5 border-3 border-zinc-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b-2 border-zinc-900 pb-3 gap-2">
-          <div className="flex items-center space-x-2">
-            <ShieldAlert className="w-5 h-5 text-red-600" />
-            <h3 className="font-black text-sm sm:text-base uppercase tracking-wide text-zinc-900">
-              Controle Prioritário de NFs e Vencimentos
+      {/* Upcoming / Priority NFs Table */}
+      <div className="bg-white border border-zinc-200 rounded-xl shadow-xs overflow-hidden">
+        <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-zinc-100">
+          <div>
+            <h3 className="text-sm font-semibold text-zinc-900">
+              Vencimentos prioritários
             </h3>
+            <p className="text-xs text-zinc-500 mt-0.5">
+              Próximas notas a emitir ou pagamentos pendentes
+            </p>
           </div>
           <button
+            type="button"
             onClick={() => onNavigateToTable('nao_emitida')}
-            className="inline-flex items-center space-x-1 text-xs font-black uppercase text-amber-600 hover:text-amber-700 underline cursor-pointer"
+            className="text-xs font-medium text-zinc-600 hover:text-zinc-900 transition cursor-pointer self-start sm:self-auto"
           >
-            <span>Ver todas as NFs pendentes na Tabela ↗</span>
+            Ver todas na tabela →
           </button>
         </div>
 
-        <div className="overflow-x-auto border-2 border-zinc-900">
-          <table className="w-full text-left text-xs font-bold">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs border-collapse">
             <thead>
-              <tr className="bg-zinc-900 text-white uppercase text-[10px] tracking-wider border-b-2 border-zinc-900">
-                <th className="p-2.5">Vencimento NF</th>
-                <th className="p-2.5">Clube / Cliente</th>
-                <th className="p-2.5">Atleta</th>
-                <th className="p-2.5">Parcela</th>
-                <th className="p-2.5 text-right">Comissão MMB</th>
-                <th className="p-2.5">Status NF</th>
-                <th className="p-2.5 text-center">Ação</th>
+              <tr className="bg-zinc-50 text-zinc-500 border-b border-zinc-200 font-medium">
+                <th className="py-2.5 pl-5 pr-3">Vencimento</th>
+                <th className="py-2.5 px-3">Clube</th>
+                <th className="py-2.5 px-3">Atleta</th>
+                <th className="py-2.5 px-3">Parcela</th>
+                <th className="py-2.5 px-3 text-right">Valor MMB</th>
+                <th className="py-2.5 px-3">Status NF</th>
+                <th className="py-2.5 pl-3 pr-5 text-right">Ação</th>
               </tr>
             </thead>
-            <tbody className="divide-y border-zinc-200">
+            <tbody className="divide-y divide-zinc-100">
               {upcomingRecords.length > 0 ? (
                 upcomingRecords.map((rec) => {
                   const isAtrasada = isPastDate(rec.dataVencimentoNF) && rec.statusNF !== 'Emitida';
                   return (
-                    <tr 
-                      key={rec.id} 
-                      className={`hover:bg-amber-50 transition ${
-                        isAtrasada ? 'bg-red-50/80' : ''
-                      }`}
-                    >
-                      <td className="p-2.5 font-mono font-black text-zinc-900 whitespace-nowrap">
-                        <div className="flex items-center space-x-1">
-                          {isAtrasada && <AlertTriangle className="w-3.5 h-3.5 text-red-600 flex-shrink-0" />}
-                          <span>{rec.dataVencimentoNF || '-'}</span>
+                    <tr key={rec.id} className="hover:bg-zinc-50/80 transition">
+                      <td className="py-3 pl-5 pr-3 font-mono tabular-nums whitespace-nowrap">
+                        <div className={`inline-flex items-center gap-1.5 ${isAtrasada ? 'text-rose-700 font-medium' : 'text-zinc-800'}`}>
+                          {isAtrasada && <AlertTriangle className="w-3.5 h-3.5 text-rose-600 flex-shrink-0" />}
+                          <span>{formatDate(rec.dataVencimentoNF)}</span>
                         </div>
                       </td>
-                      <td className="p-2.5 text-zinc-900 font-black uppercase">
+                      <td className="py-3 px-3 font-medium text-zinc-900">
                         {rec.clube || rec.clienteNome}
                       </td>
-                      <td className="p-2.5 text-zinc-700 font-bold uppercase">
-                        {rec.atleta || '-'}
+                      <td className="py-3 px-3 text-zinc-600">
+                        {rec.atleta || '—'}
                       </td>
-                      <td className="p-2.5 font-mono text-zinc-800">
+                      <td className="py-3 px-3 font-mono tabular-nums text-zinc-500">
                         {rec.parcelaAtual || 1}/{rec.totalParcelas || 1}
                       </td>
-                      <td className="p-2.5 text-right font-mono font-black text-emerald-800 whitespace-nowrap">
+                      <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-zinc-900 whitespace-nowrap">
                         {formatCurrency(rec.valorComissao)}
                       </td>
-                      <td className="p-2.5">
-                        <span className={`px-2 py-0.5 text-[10px] font-black uppercase border border-zinc-900 inline-block ${
-                          isAtrasada 
-                            ? 'bg-red-600 text-white' 
-                            : rec.statusNF === 'Emitida' 
-                              ? 'bg-sky-400 text-zinc-950' 
-                              : 'bg-amber-300 text-zinc-950'
+                      <td className="py-3 px-3">
+                        <span className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium border whitespace-nowrap ${
+                          isAtrasada
+                            ? 'bg-rose-50 text-rose-700 border-rose-200'
+                            : rec.statusNF === 'Emitida'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-amber-50 text-amber-700 border-amber-200'
                         }`}>
-                          {isAtrasada ? 'ATRASADA' : (rec.statusNF || 'Não emitida')}
+                          {isAtrasada ? 'Atrasada' : (rec.statusNF === 'Pendente' ? 'Não emitida' : (rec.statusNF || 'Não emitida'))}
                         </span>
                       </td>
-                      <td className="p-2.5 text-center whitespace-nowrap">
+                      <td className="py-3 pl-3 pr-5 text-right whitespace-nowrap">
                         <button
+                          type="button"
                           onClick={() => onOpenRecordDetail(rec)}
-                          className="px-2.5 py-1 bg-zinc-900 hover:bg-zinc-800 text-white text-[10px] font-black uppercase border border-zinc-900 shadow-[1px_1px_0px_0px_rgba(0,0,0,1)] active:translate-x-0.5 cursor-pointer"
+                          className="px-2.5 h-7 rounded-md border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-xs font-medium transition cursor-pointer"
                         >
-                          Ver / Editar
+                          Editar
                         </button>
                       </td>
                     </tr>
@@ -729,7 +656,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 })
               ) : (
                 <tr>
-                  <td colSpan={7} className="p-4 text-center text-xs font-bold text-zinc-500 uppercase">
+                  <td colSpan={7} className="py-10 text-center text-sm text-zinc-400">
                     Nenhuma nota fiscal pendente encontrada.
                   </td>
                 </tr>

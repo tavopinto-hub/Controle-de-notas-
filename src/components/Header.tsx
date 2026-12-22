@@ -1,5 +1,5 @@
 import React from 'react';
-import { Bell, Mail, Sparkles, FileSpreadsheet } from 'lucide-react';
+import { Bell, Mail, FileSpreadsheet } from 'lucide-react';
 import { AppNotification, EmailSettings, GoogleSheetSettings } from '../types';
 import mbSportsLogo from '../assets/images/mb_sports_official_logo_1784828804195.jpg';
 
@@ -16,7 +16,6 @@ interface HeaderProps {
 }
 
 export const Header: React.FC<HeaderProps> = ({
-  notifications,
   emailSettings,
   sheetSettings,
   onOpenEmailModal,
@@ -28,105 +27,103 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const isSheetsConnected = Boolean(sheetSettings?.accessToken || sheetSettings?.webAppUrl);
 
+  const cloudLabel =
+    cloudStatus === 'error'
+      ? 'Reconectando'
+      : cloudStatus === 'connecting'
+        ? 'Sincronizando'
+        : 'Nuvem ativa';
+
+  const cloudDotClass =
+    cloudStatus === 'error'
+      ? 'bg-rose-500'
+      : cloudStatus === 'connecting'
+        ? 'bg-amber-500'
+        : 'bg-emerald-500';
+
   return (
-    <header className="bg-white border-b-4 border-zinc-900 text-zinc-900 sticky top-0 z-30 shadow-md">
-      <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-3 sm:py-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 sm:gap-4">
-        {/* Brand & Prominent Logo */}
-        <div className="flex items-center space-x-3 sm:space-x-5">
-          {/* Bigger, High-Impact Logo Frame */}
-          <div className="h-20 sm:h-28 md:h-32 w-56 sm:w-72 md:w-96 bg-white border-3 sm:border-4 border-zinc-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] flex items-center justify-center p-2 sm:p-2.5 overflow-hidden flex-shrink-0 group transition-all">
+    <header className="bg-white/95 backdrop-blur-xs border-b border-zinc-200 sticky top-0 z-30">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+        {/* Brand & Compact Logo */}
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="h-9 sm:h-10 w-auto max-w-[148px] flex items-center justify-center flex-shrink-0 overflow-hidden">
             <img
               src={mbSportsLogo}
-              alt="MB Sports Logo"
+              alt="MB Sports"
               referrerPolicy="no-referrer"
-              className="w-full h-full object-contain group-hover:scale-105 transition-transform duration-200"
+              className="h-full w-auto object-contain"
             />
           </div>
 
-          <div className="flex flex-col justify-center gap-1">
-            <span className="inline-flex items-center px-3 py-1.5 font-black text-xs sm:text-sm uppercase tracking-wider bg-zinc-900 text-emerald-400 border-2 border-zinc-900 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] w-max">
-              <Sparkles className="w-3.5 h-3.5 mr-1.5 text-emerald-400" />
-              Gestão de Comissões & NFs
+          <div className="hidden sm:flex items-center gap-3 pl-3.5 border-l border-zinc-200 min-w-0">
+            <span className="text-sm font-medium text-zinc-700 whitespace-nowrap">
+              Gestão de Comissões
             </span>
             <button
               type="button"
               onClick={onForceCloudSync}
-              title="Clique para sincronizar com a nuvem e com a planilha agora"
-              className={`flex items-center space-x-1.5 px-2 py-0.5 border text-[10px] sm:text-xs font-black uppercase w-max cursor-pointer transition ${
-                cloudStatus === 'error'
-                  ? 'bg-rose-100 border-rose-500 text-rose-950'
-                  : cloudStatus === 'connecting'
-                    ? 'bg-amber-100 border-amber-500 text-amber-950'
-                    : 'bg-emerald-100 border-emerald-500 text-emerald-950 hover:bg-emerald-200'
-              }`}
+              title="Clique para sincronizar com a nuvem e a planilha"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-500 hover:text-zinc-900 transition cursor-pointer whitespace-nowrap"
             >
-              <span className="relative flex h-2 w-2">
-                <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
-                  cloudStatus === 'error' ? 'bg-rose-400' : cloudStatus === 'connecting' ? 'bg-amber-400' : 'bg-emerald-400'
-                }`}></span>
-                <span className={`relative inline-flex rounded-full h-2 w-2 ${
-                  cloudStatus === 'error' ? 'bg-rose-600' : cloudStatus === 'connecting' ? 'bg-amber-600' : 'bg-emerald-600'
-                }`}></span>
-              </span>
-              <span>
-                {cloudStatus === 'error'
-                  ? 'Reconectando Nuvem...'
-                  : cloudStatus === 'connecting'
-                    ? 'Sincronizando Nuvem...'
-                    : 'Nuvem em Tempo Real (iPhone + iPad + PC)'}
-              </span>
+              <span className={`w-1.5 h-1.5 rounded-full ${cloudDotClass}`} />
+              <span>{cloudLabel}</span>
             </button>
           </div>
         </div>
 
-        {/* Action Controls - Optimised for touch & mobile */}
-        <div className="flex items-center justify-end space-x-2 sm:space-x-3 border-t sm:border-t-0 pt-2 sm:pt-0 border-zinc-200">
-          {/* Google Sheets Modal Button */}
+        {/* Action Controls */}
+        <div className="flex items-center gap-2 shrink-0">
           <button
+            type="button"
+            onClick={onForceCloudSync}
+            title="Sincronizar com a nuvem"
+            className="sm:hidden inline-flex items-center justify-center w-9 h-9 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-600 cursor-pointer"
+          >
+            <span className={`w-2 h-2 rounded-full ${cloudDotClass}`} />
+          </button>
+
+          {/* Google Sheets Button */}
+          <button
+            type="button"
             onClick={onOpenSheetsModal}
-            className={`flex-1 sm:flex-initial flex items-center justify-center space-x-1.5 px-3 py-2.5 sm:py-2 border-2 border-zinc-900 text-zinc-950 text-xs font-black uppercase tracking-wider shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition active:translate-x-0.5 active:translate-y-0.5 min-h-[44px] sm:min-h-0 cursor-pointer ${
-              isSheetsConnected
-                ? 'bg-emerald-400 hover:bg-emerald-300 active:bg-emerald-500'
-                : 'bg-amber-300 hover:bg-amber-200 active:bg-amber-400'
-            }`}
+            className="inline-flex items-center gap-2 px-3 h-9 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 hover:text-zinc-900 text-xs font-medium transition cursor-pointer whitespace-nowrap"
             title={
               isSheetsConnected
                 ? 'Google Sheets conectado em 2 vias (App ↔ Planilha)'
-                : 'Leitura ativa. Clique para conectar gravação do App na planilha'
+                : 'Configurar gravação bidirecional no Google Sheets'
             }
           >
-            <FileSpreadsheet className="w-4 h-4 text-zinc-950 flex-shrink-0" />
-            <span className="inline text-[11px] sm:text-xs">
-              {isSheetsConnected ? 'Sheets 2-Vias' : 'Conectar Sheets'}
-            </span>
+            <FileSpreadsheet className="w-4 h-4 text-zinc-500 flex-shrink-0" />
+            <span className="hidden xs:inline">Sheets</span>
             <span
-              className={`w-2.5 h-2.5 rounded-full border border-zinc-900 flex-shrink-0 ${
-                isSheetsConnected ? 'bg-emerald-950' : 'bg-rose-600 animate-ping'
+              className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+                isSheetsConnected ? 'bg-emerald-500' : 'bg-amber-500'
               }`}
             />
           </button>
 
-          {/* E-mail configuration status button */}
+          {/* Email Configuration Button */}
           <button
+            type="button"
             onClick={onOpenEmailModal}
-            className="flex-1 sm:flex-initial flex items-center justify-center space-x-1.5 px-3 py-2.5 sm:py-2 bg-white hover:bg-zinc-100 active:bg-zinc-200 border-2 border-zinc-900 text-zinc-900 text-xs font-black uppercase tracking-wider shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition active:translate-x-0.5 active:translate-y-0.5 min-h-[44px] sm:min-h-0 cursor-pointer"
-            title="Configurações de E-mail"
+            className="inline-flex items-center gap-2 px-3 h-9 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 hover:text-zinc-900 text-xs font-medium transition cursor-pointer whitespace-nowrap"
+            title="Configurações de e-mail"
           >
-            <Mail className="w-4 h-4 text-zinc-900 flex-shrink-0" />
-            <span className="hidden md:inline max-w-[120px] truncate">{emailSettings.userEmail}</span>
-            <span className="inline md:hidden text-[11px]">E-mail</span>
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border border-zinc-900 flex-shrink-0"></span>
+            <Mail className="w-4 h-4 text-zinc-500 flex-shrink-0" />
+            <span className="hidden md:inline max-w-[140px] truncate">{emailSettings.userEmail}</span>
+            <span className="inline md:hidden">E-mail</span>
           </button>
 
-          {/* Notifications button */}
+          {/* Notifications Button */}
           <button
+            type="button"
             onClick={onOpenNotifications}
-            className="relative p-2.5 sm:p-2 bg-zinc-900 hover:bg-zinc-800 text-white border-2 border-zinc-900 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center cursor-pointer"
-            title="Central de Notificações"
+            className="relative inline-flex items-center justify-center w-9 h-9 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 hover:text-zinc-900 transition cursor-pointer"
+            title="Notificações"
           >
-            <Bell className="w-5 h-5 text-white" />
+            <Bell className="w-4 h-4" />
             {unreadCount > 0 && (
-              <span className="absolute -top-1.5 -right-1.5 w-5 h-5 bg-amber-400 text-zinc-900 font-black text-[10px] flex items-center justify-center border-2 border-zinc-900 animate-bounce">
+              <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-zinc-900 text-white text-[10px] font-semibold flex items-center justify-center tabular-nums">
                 {unreadCount}
               </span>
             )}
