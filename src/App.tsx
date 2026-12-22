@@ -44,7 +44,8 @@ import {
   subscribeToSheetSettings,
   saveSheetSettingsToFirestore,
   subscribeToEmailSettings,
-  saveEmailSettingsToFirestore
+  saveEmailSettingsToFirestore,
+  isFirestoreDatabaseMissing
 } from './lib/firebase';
 
 const STORAGE_KEY_RECORDS = 'app_commission_records_v1';
@@ -531,12 +532,17 @@ export default function App() {
         const normalizedMerged = normalizeRecordsClubeAtleta(deduplicateRecords(merged));
 
         if (hasChanges) {
+          const changedFromSheet = getChangedRecords(currentAppRecords, normalizedMerged);
           recordsRef.current = normalizedMerged;
           setRecords(normalizedMerged);
-          saveBatchRecordsToFirestore(normalizedMerged).catch((err) => {
-            console.warn('Firestore import sync:', err);
-            showToast('Erro ao salvar alterações da planilha na nuvem.', 'error');
-          });
+          if (changedFromSheet.length > 0) {
+            saveBatchRecordsToFirestore(changedFromSheet).catch((err) => {
+              console.warn('Firestore import sync:', err);
+              if (!isFirestoreDatabaseMissing()) {
+                showToast('Alterações aplicadas no app, mas houve erro ao salvar na nuvem.', 'error');
+              }
+            });
+          }
           if (removedIds.length > 0) {
             deleteBatchRecordsFromFirestore(removedIds).catch((err) => {
               console.warn('Firestore zero-cleanup sync:', err);
@@ -626,6 +632,15 @@ export default function App() {
         }
       },
       (err) => {
+        if (isFirestoreDatabaseMissing()) {
+          firestoreReadyRef.current = true;
+          setCloudStatus('synced');
+          if (!hasRunInitialSheetSyncRef.current && (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl)) {
+            hasRunInitialSheetSyncRef.current = true;
+            handleImportFromSheets({ silent: true }).catch(() => {});
+          }
+          return;
+        }
         setCloudStatus('error');
         console.warn('Erro de conexão com a nuvem Firestore:', err);
       }
@@ -954,12 +969,27 @@ export default function App() {
     };
   }, [handleSyncToSheets, handleDeleteFromSheets]);
 
+  // Send ONLY the newly created / edited pending batch rows to Google Sheets
+  const handleSendPendingBatchToSheets = useCallback(async () => {
+    if (!pendingPasteRecords.length) {
+      showToast('Nenhuma linha nova no lote para enviar.', 'info');
+      return;
+    }
+    if (!hasSheetWriteCredentials()) {
+      setIsSheetsModalOpen(true);
+      showToast('Configure o Apps Script v3.0 ou conecte sua conta Google para enviar somente este lote.', 'info');
+      return;
+    }
+    await handleSyncToSheets(pendingPasteRecords, true);
+  }, [pendingPasteRecords, hasSheetWriteCredentials, handleSyncToSheets, showToast]);
+
   // Trigger Google Sign-In synchronously inside the click gesture (before any await fetch)
   // to prevent browsers/Safari/iframes from blocking the popup or invalidating the request.
   const handleConnectGoogleAndSync = useCallback(async () => {
     const activeSettings = sheetSettingsRef.current;
+    const targetBatch = pendingPasteRecords.length > 0 ? pendingPasteRecords : undefined;
     if (activeSettings.webAppUrl || activeSettings.accessToken || getCachedAccessToken()) {
-      await handleSyncToSheets(undefined, true);
+      await handleSyncToSheets(targetBatch, true);
       return;
     }
     try {
@@ -970,25 +1000,32 @@ export default function App() {
         isConnected: true
       };
       handleUpdateSheetSettings(updatedSettings);
-      await handleSyncToSheets(undefined, true, updatedSettings);
+      await handleSyncToSheets(targetBatch, true, updatedSettings);
     } catch (authErr: any) {
       const msg = authErr?.message || 'Autorização Google não concluída.';
       setSheetWriteError(msg);
       setNeedsSheetWriteAuth(true);
       showToast(msg, 'error');
     }
-  }, [handleSyncToSheets, handleUpdateSheetSettings, showToast]);
+  }, [pendingPasteRecords, handleSyncToSheets, handleUpdateSheetSettings, showToast]);
 
   // Manual Cloud Sync button in Header
   const handleForceCloudSync = useCallback(async () => {
     setCloudStatus('connecting');
     try {
-      await saveBatchRecordsToFirestore(recordsRef.current);
+      if (!isFirestoreDatabaseMissing()) {
+        await saveBatchRecordsToFirestore(recordsRef.current);
+      }
       setCloudStatus('synced');
       if (sheetSettingsRef.current.spreadsheetId || sheetSettingsRef.current.webAppUrl) {
         await handleImportFromSheets({ silent: false });
       } else {
-        showToast('Nuvem sincronizada entre todos os dispositivos!', 'success');
+        showToast(
+          isFirestoreDatabaseMissing()
+            ? 'Dados salvos neste aparelho. Configure o Google Sheets para sincronizar.'
+            : 'Nuvem sincronizada entre todos os dispositivos!',
+          isFirestoreDatabaseMissing() ? 'info' : 'success'
+        );
       }
     } catch (err) {
       setCloudStatus('error');
@@ -1542,7 +1579,7 @@ export default function App() {
               userEmail={emailSettings.userEmail}
             />
 
-            {/* Batch ready to paste into the master Google Sheet (only shows when user added/edited entries) */}
+            {/* Batch ready to send or paste into the master Google Sheet (ONLY newly added/edited rows) */}
             <PendingPastePanel
               records={pendingPasteRecords}
               spreadsheetUrl={sheetSettings.spreadsheetUrl}
@@ -1552,6 +1589,8 @@ export default function App() {
                 showToast('Lote de colagem limpo. Seus lançamentos continuam salvos no app.', 'info');
               }}
               onNotify={showToast}
+              onSendBatchToSheets={handleSendPendingBatchToSheets}
+              isSendingBatch={isSheetsSyncing}
             />
 
             {/* Spreadsheet Table */}
@@ -1594,6 +1633,8 @@ export default function App() {
                 showToast('Lote de colagem limpo. Seus lançamentos continuam salvos no app.', 'info');
               }}
               onNotify={showToast}
+              onSendBatchToSheets={handleSendPendingBatchToSheets}
+              isSendingBatch={isSheetsSyncing}
             />
             <SyncView
               records={records}

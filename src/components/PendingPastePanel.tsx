@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { Copy, Check, FileSpreadsheet, FileDown, Trash2, ChevronDown, ChevronUp, X, ExternalLink } from 'lucide-react';
+import { Copy, Check, FileSpreadsheet, FileDown, Trash2, ChevronDown, ChevronUp, X, ExternalLink, Upload } from 'lucide-react';
 import { CommissionRecord } from '../types';
 import {
   GOOGLE_SHEETS_HEADERS,
@@ -17,6 +17,8 @@ interface PendingPastePanelProps {
   onRemoveFromBatch: (id: string) => void;
   onClearBatch: () => void;
   onNotify?: (message: string, type?: 'success' | 'info' | 'error') => void;
+  onSendBatchToSheets?: () => void;
+  isSendingBatch?: boolean;
 }
 
 export const PendingPastePanel: React.FC<PendingPastePanelProps> = ({
@@ -24,7 +26,9 @@ export const PendingPastePanel: React.FC<PendingPastePanelProps> = ({
   spreadsheetUrl,
   onRemoveFromBatch,
   onClearBatch,
-  onNotify
+  onNotify,
+  onSendBatchToSheets,
+  isSendingBatch = false
 }) => {
   const [copiedMode, setCopiedMode] = useState<'rows' | 'headers' | null>(null);
   const [isExpanded, setIsExpanded] = useState(false);
@@ -105,12 +109,33 @@ export const PendingPastePanel: React.FC<PendingPastePanelProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onSendBatchToSheets && (
+            <button
+              type="button"
+              onClick={onSendBatchToSheets}
+              disabled={isSendingBatch}
+              className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium transition disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              title="Envia somente estas linhas novas para a planilha Google (sem tocar no restante)"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>
+                {isSendingBatch
+                  ? 'Enviando...'
+                  : `Enviar só ${records.length === 1 ? 'esta linha' : `${records.length} linhas`}`}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleCopyRows}
-            className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium transition cursor-pointer whitespace-nowrap"
+            className={`inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-lg text-xs font-medium transition cursor-pointer whitespace-nowrap ${
+              onSendBatchToSheets
+                ? 'border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-800'
+                : 'bg-zinc-900 hover:bg-zinc-800 text-white'
+            }`}
           >
-            {copiedMode === 'rows' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+            {copiedMode === 'rows' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
             <span>{copiedMode === 'rows' ? 'Copiado!' : `Copiar ${records.length === 1 ? 'linha' : `${records.length} linhas`}`}</span>
           </button>
 

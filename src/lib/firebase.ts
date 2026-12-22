@@ -46,12 +46,35 @@ export function sanitizeForFirestore<T>(input: T): T {
   return input;
 }
 
+let firestoreDatabaseMissing = false;
+
+export function isFirestoreDatabaseMissing(): boolean {
+  return firestoreDatabaseMissing;
+}
+
+function detectMissingDatabaseError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error || '');
+  const code = (error as any)?.code || '';
+  return (
+    code === 'not-found' ||
+    msg.includes('does not exist') ||
+    msg.includes('NOT_FOUND') ||
+    msg.includes('database (default)')
+  );
+}
+
 // Validate Connection to Firestore on startup
 export async function testFirestoreConnection(): Promise<boolean> {
   try {
     await getDocFromServer(doc(db, '_connection_test', 'status'));
+    firestoreDatabaseMissing = false;
     return true;
   } catch (error) {
+    if (detectMissingDatabaseError(error)) {
+      firestoreDatabaseMissing = true;
+      console.warn('Firestore database (default) not found; running in local + Google Sheets mode.');
+      return false;
+    }
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.warn('Firestore client is offline or checking connection.');
     }
@@ -154,6 +177,11 @@ export function subscribeToRecords(
       onUpdate(records, snapshot.metadata.fromCache);
     },
     (error) => {
+      if (detectMissingDatabaseError(error)) {
+        firestoreDatabaseMissing = true;
+        if (onError) onError(error);
+        return;
+      }
       handleFirestoreError(error, OperationType.GET, COLLECTION_RECORDS, false);
       if (onError) onError(error);
     }
@@ -164,12 +192,17 @@ export function subscribeToRecords(
  * Saves or updates a single record in Firestore.
  */
 export async function saveRecordToFirestore(record: CommissionRecord): Promise<void> {
+  if (firestoreDatabaseMissing) return;
   const path = `${COLLECTION_RECORDS}/${record.id}`;
   try {
     const docRef = doc(db, COLLECTION_RECORDS, record.id);
     const cleanPayload = sanitizeForFirestore(record);
     await setDoc(docRef, cleanPayload, { merge: true });
   } catch (error) {
+    if (detectMissingDatabaseError(error)) {
+      firestoreDatabaseMissing = true;
+      return;
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -178,7 +211,7 @@ export async function saveRecordToFirestore(record: CommissionRecord): Promise<v
  * Batch saves multiple records to Firestore (in chunks of 400 to avoid Firestore 500 ops limit).
  */
 export async function saveBatchRecordsToFirestore(records: CommissionRecord[]): Promise<void> {
-  if (!records.length) return;
+  if (!records.length || firestoreDatabaseMissing) return;
 
   const chunkSize = 400;
   for (let i = 0; i < records.length; i += chunkSize) {
@@ -192,6 +225,10 @@ export async function saveBatchRecordsToFirestore(records: CommissionRecord[]): 
     try {
       await batch.commit();
     } catch (error) {
+      if (detectMissingDatabaseError(error)) {
+        firestoreDatabaseMissing = true;
+        return;
+      }
       handleFirestoreError(error, OperationType.WRITE, COLLECTION_RECORDS);
     }
   }
@@ -201,11 +238,16 @@ export async function saveBatchRecordsToFirestore(records: CommissionRecord[]): 
  * Deletes a single record from Firestore.
  */
 export async function deleteRecordFromFirestore(recordId: string): Promise<void> {
+  if (firestoreDatabaseMissing) return;
   const path = `${COLLECTION_RECORDS}/${recordId}`;
   try {
     const docRef = doc(db, COLLECTION_RECORDS, recordId);
     await deleteDoc(docRef);
   } catch (error) {
+    if (detectMissingDatabaseError(error)) {
+      firestoreDatabaseMissing = true;
+      return;
+    }
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
@@ -214,7 +256,7 @@ export async function deleteRecordFromFirestore(recordId: string): Promise<void>
  * Batch deletes multiple records from Firestore (e.g. after deduplication).
  */
 export async function deleteBatchRecordsFromFirestore(recordIds: string[]): Promise<void> {
-  if (!recordIds.length) return;
+  if (!recordIds.length || firestoreDatabaseMissing) return;
 
   const chunkSize = 400;
   for (let i = 0; i < recordIds.length; i += chunkSize) {
@@ -227,6 +269,10 @@ export async function deleteBatchRecordsFromFirestore(recordIds: string[]): Prom
     try {
       await batch.commit();
     } catch (error) {
+      if (detectMissingDatabaseError(error)) {
+        firestoreDatabaseMissing = true;
+        return;
+      }
       handleFirestoreError(error, OperationType.DELETE, COLLECTION_RECORDS);
     }
   }
@@ -272,11 +318,16 @@ export function subscribeToSheetSettings(
  * Explicitly omits transient in-memory OAuth accessToken.
  */
 export async function saveSheetSettingsToFirestore(settings: GoogleSheetSettings): Promise<void> {
+  if (firestoreDatabaseMissing) return;
   try {
     const { accessToken: _omitToken, ...persistable } = settings;
     const docRef = doc(db, COLLECTION_SETTINGS, 'sheets');
     await setDoc(docRef, sanitizeForFirestore(persistable), { merge: true });
   } catch (error) {
+    if (detectMissingDatabaseError(error)) {
+      firestoreDatabaseMissing = true;
+      return;
+    }
     console.warn('Failed to save sheet settings to Firestore:', error);
   }
 }
@@ -305,10 +356,15 @@ export function subscribeToEmailSettings(
  * Saves Email settings to Firestore for cross-device synchronization.
  */
 export async function saveEmailSettingsToFirestore(settings: EmailSettings): Promise<void> {
+  if (firestoreDatabaseMissing) return;
   try {
     const docRef = doc(db, COLLECTION_SETTINGS, 'email');
     await setDoc(docRef, sanitizeForFirestore(settings), { merge: true });
   } catch (error) {
+    if (detectMissingDatabaseError(error)) {
+      firestoreDatabaseMissing = true;
+      return;
+    }
     console.warn('Failed to save email settings to Firestore:', error);
   }
 }

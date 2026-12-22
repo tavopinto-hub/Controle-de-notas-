@@ -1018,7 +1018,7 @@ export async function syncRecordsToSheetsViaOAuth(
 export async function fetchSheetMatrixViaWebApp(
   webAppUrl: string,
   sheetName?: string
-): Promise<{ ok: boolean; rows?: any[][]; sheetName?: string; error?: string }> {
+): Promise<{ ok: boolean; rows?: any[][]; sheetName?: string; version?: string; error?: string }> {
   try {
     const trimmed = webAppUrl.trim();
     const sep = trimmed.includes('?') ? '&' : '?';
@@ -1041,7 +1041,8 @@ export async function fetchSheetMatrixViaWebApp(
     return {
       ok: true,
       rows: Array.isArray(parsed.rows) ? parsed.rows : [],
-      sheetName: parsed.sheetName
+      sheetName: parsed.sheetName,
+      version: parsed.version ? String(parsed.version) : undefined
     };
   } catch (err: any) {
     return { ok: false, error: err?.message || 'Falha ao ler via Apps Script.' };
@@ -1086,6 +1087,12 @@ export async function upsertRecordsToSheetsViaWebApp(
     const parsed = JSON.parse(text);
     if (parsed.status === 'error') {
       return { ok: false, error: parsed.message || 'Erro retornado pelo Apps Script.' };
+    }
+    if (parsed.action && parsed.action !== 'upsert') {
+      return {
+        ok: false,
+        error: 'Seu Apps Script ainda está na versão antiga. Copie o código v3.0 na aba Sincronização e crie uma "Nova implantação" na planilha.'
+      };
     }
     return {
       ok: true,
@@ -1140,7 +1147,7 @@ export async function syncRecordsToSheetsViaWebApp(
 
 export async function testWebAppDirectly(
   webAppUrl: string
-): Promise<{ ok: boolean; sheetName?: string; rowCount?: number; message?: string; error?: string }> {
+): Promise<{ ok: boolean; sheetName?: string; rowCount?: number; version?: string; message?: string; error?: string }> {
   const trimmed = webAppUrl.trim();
   if (!trimmed) {
     return { ok: false, error: 'Cole a URL completa do Apps Script (terminada em /exec).' };
@@ -1156,11 +1163,21 @@ export async function testWebAppDirectly(
     return { ok: false, error: result.error };
   }
   const rowCount = Math.max(0, (result.rows?.length || 1) - 1);
+  if (result.version !== '3.0') {
+    return {
+      ok: true,
+      sheetName: result.sheetName,
+      rowCount,
+      version: result.version,
+      message: `Conectado à aba "${result.sheetName || 'ativa'}" (${rowCount} linhas), mas o script é antigo. Atualize para o código v3.0 (Nova implantação) para evitar duplicidades.`
+    };
+  }
   return {
     ok: true,
     sheetName: result.sheetName,
     rowCount,
-    message: `Conexão confirmada! Aba "${result.sheetName || 'ativa'}" (${rowCount} linhas).`
+    version: result.version,
+    message: `Conexão v3.0 (incremental) confirmada! Aba "${result.sheetName || 'ativa'}" (${rowCount} linhas).`
   };
 }
 
