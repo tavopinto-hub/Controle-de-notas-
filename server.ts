@@ -1,7 +1,7 @@
 import express from "express";
 import path from "path";
 import multer from "multer";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import { createServer as createViteServer } from "vite";
 import * as XLSX from "xlsx";
 import { google } from "googleapis";
@@ -22,15 +22,21 @@ const PORT = 3000;
 
 app.use(express.json({ limit: '20mb' }));
 
-// Initialize Gemini Client safely
-function getGeminiClient(req?: express.Request): GoogleGenAI | null {
-  const customKey = (req?.headers?.["x-gemini-api-key"] as string) || req?.body?.customApiKey;
-  const apiKey = customKey || process.env.GEMINI_API_KEY;
+// Shared Gemini client (server-side only, with telemetry header)
+let sharedGeminiClient: GoogleGenAI | null = null;
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    console.warn("⚠️ GEMINI_API_KEY não definida no ambiente nem no cabeçalho x-gemini-api-key.");
+    console.warn("⚠️ GEMINI_API_KEY não definida no ambiente.");
     return null;
   }
-  return new GoogleGenAI({ apiKey });
+  if (!sharedGeminiClient) {
+    sharedGeminiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return sharedGeminiClient;
 }
 
 // Health check endpoint
@@ -46,20 +52,45 @@ function getSheetsClient(accessToken?: string) {
   return google.sheets({ version: "v4", auth });
 }
 
+// Helper to format a local Date object to YYYY-MM-DD without timezone drift
+function formatLocalIsoDate(dt: Date): string {
+  const yyyy = dt.getFullYear();
+  const mm = String(dt.getMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+// Helper to add months to YYYY-MM-DD preserving anchor day (e.g. Jan 31 + 1m -> Feb 28)
+function addMonthsPreservingDayServer(isoDate: string, monthsToAdd: number): string {
+  const match = isoDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return isoDate;
+  const year = parseInt(match[1], 10);
+  const month = parseInt(match[2], 10);
+  const day = parseInt(match[3], 10);
+  const totalMonths = (year * 12) + (month - 1) + monthsToAdd;
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonthIndex = ((totalMonths % 12) + 12) % 12;
+  const lastDayOfMonth = new Date(Date.UTC(targetYear, targetMonthIndex + 1, 0)).getUTCDate();
+  const targetDay = Math.min(day, lastDayOfMonth);
+  return `${targetYear}-${String(targetMonthIndex + 1).padStart(2, '0')}-${String(targetDay).padStart(2, '0')}`;
+}
+
 // Helper to normalize any date string into standard ISO YYYY-MM-DD
 function normalizeToIsoDate(dateStr: any): string {
   if (!dateStr || typeof dateStr !== 'string') return '';
   const trimmed = dateStr.trim();
+  if (!trimmed || trimmed === '-' || /^(n\/a|null|undefined|não informado|nao informado)$/i.test(trimmed)) return '';
 
-  // YYYY-MM-DD
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  // YYYY-MM-DD (or ISO timestamp prefix)
+  const isoPrefix = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoPrefix) return `${isoPrefix[1]}-${isoPrefix[2]}-${isoPrefix[3]}`;
 
-  // DD/MM/YYYY
-  const brMatch = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  // DD/MM/YYYY or DD/MM/YY
+  const brMatch = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/);
   if (brMatch) {
     const d = brMatch[1].padStart(2, '0');
     const m = brMatch[2].padStart(2, '0');
-    const y = brMatch[3];
+    const y = brMatch[3].length === 2 ? `20${brMatch[3]}` : brMatch[3];
     return `${y}-${m}-${d}`;
   }
 
@@ -72,27 +103,37 @@ function normalizeToIsoDate(dateStr: any): string {
     return `${y}-${m}-${d}`;
   }
 
-  // DD-MM-YYYY
-  const brDashMatch = trimmed.match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/);
-  if (brDashMatch) {
-    const d = brDashMatch[1].padStart(2, '0');
-    const m = brDashMatch[2].padStart(2, '0');
-    const y = brDashMatch[3];
+  // DD-MM-YYYY or DD.MM.YYYY
+  const brSepMatch = trimmed.match(/^(\d{1,2})[\-\.](\d{1,2})[\-\.](\d{2}|\d{4})$/);
+  if (brSepMatch) {
+    const d = brSepMatch[1].padStart(2, '0');
+    const m = brSepMatch[2].padStart(2, '0');
+    const y = brSepMatch[3].length === 2 ? `20${brSepMatch[3]}` : brSepMatch[3];
     return `${y}-${m}-${d}`;
   }
 
-  // Text date like "20 de Janeiro de 2026" or "15/02/2026"
+  // PT-BR written dates: "20 de Janeiro de 2026", "5 mar 2026", "15/fev/2026"
   const monthsMap: Record<string, string> = {
-    jan: '01', janeiro: '01', fev: '02', fevereiro: '02', mar: '03', marco: '03', março: '03',
-    abr: '04', abril: '04', mai: '05', maio: '05', jun: '06', junho: '06', jul: '07', julho: '07',
-    ago: '08', agosto: '08', set: '09', setembro: '09', out: '10', outubro: '10', nov: '11', novembro: '11', dez: '12', dezembro: '12'
+    jan: '01', janeiro: '01',
+    fev: '02', fevereiro: '02',
+    mar: '03', marco: '03', 'março': '03',
+    abr: '04', abril: '04',
+    mai: '05', maio: '05',
+    jun: '06', junho: '06',
+    jul: '07', julho: '07',
+    ago: '08', agosto: '08',
+    set: '09', setembro: '09',
+    out: '10', outubro: '10',
+    nov: '11', novembro: '11',
+    dez: '12', dezembro: '12'
   };
 
-  const textMatch = trimmed.match(/(\d{1,2})\s+(?:de\s+)?([a-zçáéíóú]+)\s+(?:de\s+)?(\d{4})/i);
+  const textMatch = trimmed.match(/(\d{1,2})\s*(?:de\s+|\/|\-)?\s*([a-zçáéíóú]+)\s*(?:de\s+|\/|\-)?\s*(\d{2}|\d{4})/i);
   if (textMatch) {
     const day = textMatch[1].padStart(2, '0');
-    const monthText = textMatch[2].toLowerCase();
-    const year = textMatch[3];
+    const monthText = textMatch[2].toLowerCase().replace(/\.$/, '');
+    const rawYear = textMatch[3];
+    const year = rawYear.length === 2 ? `20${rawYear}` : rawYear;
     const monthNum = monthsMap[monthText];
     if (monthNum) {
       return `${year}-${monthNum}-${day}`;
@@ -101,207 +142,324 @@ function normalizeToIsoDate(dateStr: any): string {
 
   const parsed = new Date(trimmed);
   if (!isNaN(parsed.getTime())) {
-    return parsed.toISOString().split('T')[0];
+    return formatLocalIsoDate(parsed);
   }
 
   return '';
 }
 
+// Handles PT-BR ("1.500,50", "4.400", "88.888,89") and standard decimal ("150000.00") safely
 function parseMoneyValue(str: any): number {
-  if (typeof str === 'number') return isNaN(str) ? 0 : str;
+  if (typeof str === 'number') return Number.isFinite(str) ? str : 0;
   if (!str) return 0;
-  const cleaned = String(str).replace(/R\$\s*/gi, "").replace(/\./g, "").replace(",", ".");
+  let cleaned = String(str)
+    .replace(/R\$\s*/gi, '')
+    .replace(/\b(BRL|USD|EUR|GBP|US\$|€|\$)\b/gi, '')
+    .replace(/[€$]/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+
+  if (!cleaned) return 0;
+
+  const hasComma = cleaned.includes(',');
+  const hasDot = cleaned.includes('.');
+
+  if (hasComma && hasDot) {
+    // Whichever separator appears last is the decimal separator
+    if (cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')) {
+      cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+    } else {
+      cleaned = cleaned.replace(/,/g, '');
+    }
+  } else if (hasComma) {
+    // e.g. "4400,50" or "1,500"
+    const parts = cleaned.split(',');
+    if (parts.length === 2 && parts[1].length <= 2) {
+      cleaned = cleaned.replace(',', '.');
+    } else {
+      cleaned = cleaned.replace(/,/g, '');
+    }
+  } else if (hasDot) {
+    // e.g. "150000.00" (decimal) vs "4.400" / "1.500.000" (thousands)
+    const parts = cleaned.split('.');
+    if (parts.length === 2 && parts[1].length <= 2) {
+      // keep dot as decimal separator
+    } else {
+      cleaned = cleaned.replace(/\./g, '');
+    }
+  }
+
   const num = parseFloat(cleaned);
-  return isNaN(num) ? 0 : num;
+  return Number.isFinite(num) ? num : 0;
 }
 
-function enrichAndNormalizeContractResult(extracted: any, textContent: string = ""): any {
-  const data = { ...(extracted || {}) };
-  const rawText = textContent || "";
-
-  // Helper for ISO date formatting
-  const toIso = (d: any) => normalizeToIsoDate(d);
-
-  // 1. Regex parsing for installments and money amounts in Portuguese text
-  let numParcelasRegex = 1;
-  let valParcelaFromText = 0;
-  let totalFromText = 0;
-
-  // Pattern A: "3 parcelas de R$ 50.000,00" or "6x de R$ 20.000" or "3 parcelas iguais de R$ 100.000"
-  const pMatch1 = rawText.match(/(\d+)\s*(?:x|vezes|parcelas|prestações)(?:\s+iguais)?\s*(?:e\s+sucessivas)?\s*(?:de)?\s*R\$\s*([\d\.\,]+)/i);
-  if (pMatch1) {
-    numParcelasRegex = parseInt(pMatch1[1], 10);
-    valParcelaFromText = parseMoneyValue(pMatch1[2]);
+function cleanOptionalText(val: any): string {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (!trimmed || trimmed === '-' || /^(n\/a|null|undefined|não informado|nao informado|desconhecido|geral)$/i.test(trimmed)) {
+    return '';
   }
+  return trimmed;
+}
 
-  // Pattern B: "R$ 150.000,00 em 3 parcelas" or "R$ 300.000,00 divididos em 3 parcelas"
-  const pMatch2 = rawText.match(/R\$\s*([\d\.\,]+)\s*(?:em|dividid[oa]s?\s+em)?\s*(\d+)\s*(?:x|vezes|parcelas|prestações)/i);
-  if (pMatch2) {
-    totalFromText = parseMoneyValue(pMatch2[1]);
-    if (!pMatch1) {
-      numParcelasRegex = parseInt(pMatch2[2], 10);
-    }
-  }
-
-  // Pattern C: Portuguese word numbers ("3 parcelas", "três parcelas", "duas parcelas")
-  if (numParcelasRegex <= 1) {
-    const wordNumbers: Record<string, number> = {
-      duas: 2, três: 3, tres: 3, quatro: 4, cinco: 5,
-      seis: 6, sete: 7, oito: 8, nove: 9, dez: 10, doze: 12, vinte: 20
-    };
-    for (const [w, n] of Object.entries(wordNumbers)) {
-      if (new RegExp(`${w}\\s+parcelas`, "i").test(rawText)) {
-        numParcelasRegex = n;
-        break;
+// Unified JSON Schema for Gemini Interactions API (lowercase types)
+const CONTRACT_RESPONSE_SCHEMA = {
+  type: "object",
+  properties: {
+    isPaymentOnly: {
+      type: "boolean",
+      description: "true se o texto contiver apenas cláusula/lista/tabela de pagamentos e parcelas, sem cabeçalho completo do contrato (sem clube/atleta explícitos)."
+    },
+    numeroContrato: { type: "string", description: "Número/código do contrato se constar explicitamente; caso contrário string vazia." },
+    clienteNome: { type: "string", description: "Razão social ou nome do pagador/contratante se constar explicitamente; caso contrário string vazia." },
+    clube: { type: "string", description: "Nome oficial do clube de futebol se constar explicitamente (sem nome de atleta); caso contrário string vazia." },
+    atleta: { type: "string", description: "Nome do atleta/jogador se constar explicitamente (sem nome de clube); caso contrário string vazia." },
+    tipoContrato: { type: "string", description: "Tipo do contrato (ex: Intermediação de Transferência, Renovação Contratual, Representação Esportiva, Direitos de Imagem); caso não conste, string vazia." },
+    dataContrato: { type: "string", description: "Data de assinatura/celebração do contrato no formato YYYY-MM-DD; se não constar, string vazia." },
+    clienteCnpjCpf: { type: "string", description: "CNPJ ou CPF do contratante pagador se constar; caso contrário string vazia." },
+    servicoDescricao: { type: "string", description: "Descrição concisa do serviço/objeto; se não constar, string vazia." },
+    moeda: { type: "string", description: "Código da moeda dos valores (BRL, EUR, USD, GBP). Padrão BRL." },
+    valorBaseContrato: { type: "number", description: "Valor global do contrato de trabalho/transferência (0 se não constar)." },
+    percentualComissao: { type: "number", description: "Percentual de comissão acordado (0 se não constar)." },
+    valorComissao: { type: "number", description: "SOMA TOTAL da comissão devida (soma de todas as parcelas). Jamais apenas 1 parcela." },
+    dataVencimentoNF: { type: "string", description: "Data de vencimento da 1ª parcela / 1ª NF no formato YYYY-MM-DD; se não constar, string vazia." },
+    eParcelado: { type: "boolean", description: "true se houver 2 ou mais parcelas." },
+    numeroParcelas: { type: "integer", description: "Quantidade total de parcelas (mínimo 1)." },
+    parcelas: {
+      type: "array",
+      description: "Lista COMPLETA de todas as parcelas com número, valor exato, data de vencimento (YYYY-MM-DD) e descrição.",
+      items: {
+        type: "object",
+        properties: {
+          numeroParcela: { type: "integer" },
+          valorParcela: { type: "number" },
+          dataVencimento: { type: "string" },
+          descricao: { type: "string" }
+        },
+        required: ["numeroParcela", "valorParcela", "dataVencimento"]
       }
-    }
-    if (numParcelasRegex <= 1) {
-      const simpleNum = rawText.match(/(\d+)\s*(?:x|parcelas|vezes|prestações)/i);
-      if (simpleNum && parseInt(simpleNum[1], 10) > 1) {
-        numParcelasRegex = parseInt(simpleNum[1], 10);
-      }
-    }
+    },
+    observacoes: { type: "string", description: "Resumo objetivo das condições de pagamento, datas, gatilhos (ex: assinatura, metas, parcelas) e moeda se não for BRL." }
+  },
+  required: ["valorComissao", "eParcelado", "numeroParcelas", "parcelas"]
+};
+
+const CONTRACT_SYSTEM_INSTRUCTION = `Você é um analista especialista em auditoria e leitura de contratos de futebol e intermediação esportiva da Márcio Bittencourt Sports (MMB Sports).
+Sua tarefa é extrair com precisão absoluta os dados financeiros, clube, atleta e cronograma de parcelas a partir de PDFs completos OU de trechos curtos colados apenas com a cláusula de pagamento.
+
+REGRAS CRÍTICAS:
+1. NUNCA invente nomes, datas, CNPJs ou valores. Se o texto for apenas a cláusula/tabela de pagamentos e não mencionar clube, atleta, contratante, tipo ou data do contrato, retorne string vazia "" nesses campos e marque "isPaymentOnly": true.
+2. Separe rigorosamente "clube" e "atleta". Nunca coloque o nome do atleta dentro de "clube" nem o nome do clube dentro de "atleta".
+3. "valorComissao" DEVE ser a SOMA TOTAL de todas as parcelas da comissão da MMB Sports. Se o texto disser "3 parcelas de R$ 50.000,00", "valorComissao" = 150000. Se as parcelas tiverem valores diferentes (ex: 20.000 + 25.000 + 25.000), "valorComissao" = 70000. JAMAIS coloque o valor do salário/transferência total no lugar da comissão.
+4. Extraia TODAS as parcelas existentes em "parcelas", preservando exatamente o valor e a data de vencimento (YYYY-MM-DD) de cada uma.
+   - Se o texto informar parcelas iguais e periodicidade (ex: "4 parcelas mensais e sucessivas de R$ 30.000,00 com 1º vencimento em 10/04/2026"), gere todas as 4 parcelas no array com suas datas mensais (2026-04-10, 2026-05-10, 2026-06-10, 2026-07-10).
+   - Respeite periodicidades bimestrais, trimestrais, semestrais, anuais ou datas avulsas/irregulares quando constarem no texto.
+   - Se houver datas por extenso em português (ex: "15 de março de 2026"), converta para YYYY-MM-DD ("2026-03-15").
+   - Se houver "entrada" / "ato" / "assinatura" + parcelas restantes, inclua a entrada como parcela 1 (com a data correspondente, se informada) e as demais em sequência.
+5. "dataVencimentoNF" deve ser exatamente igual à "dataVencimento" da 1ª parcela (se houver).
+6. Se os valores estiverem em moeda estrangeira (EUR, USD, GBP), informe o código em "moeda", mantenha os números originais e mencione claramente em "observacoes" que o contrato está nessa moeda (não invente câmbio).
+7. Responda APENAS com JSON válido seguindo exatamente o schema solicitado.`;
+
+function stripJsonFences(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.startsWith('```')) {
+    return trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
   }
+  return trimmed;
+}
 
-  // Extract all monetary figures (R$) in text
-  const allMoney = (rawText.match(/R\$\s*[\d\.\,]+/gi) || []).map(parseMoneyValue).filter(n => n > 0);
+async function callGeminiContractExtraction(
+  ai: GoogleGenAI,
+  input: string | Array<{ type: string; text?: string; mime_type?: string; data?: string }>
+): Promise<any> {
+  const maxAttempts = 2;
+  let lastErr: any = null;
 
-  if (valParcelaFromText > 0 && numParcelasRegex > 1) {
-    totalFromText = valParcelaFromText * numParcelasRegex;
-  } else if (totalFromText > 0 && numParcelasRegex > 1 && valParcelaFromText === 0) {
-    valParcelaFromText = Math.round((totalFromText / numParcelasRegex) * 100) / 100;
-  } else if (allMoney.length > 0 && totalFromText === 0) {
-    totalFromText = Math.max(...allMoney);
-  }
-
-  // Determine final number of installments
-  const finalNumParcelas = Math.max(
-    data.numeroParcelas || 1,
-    data.parcelas?.length || 1,
-    numParcelasRegex || 1
-  );
-
-  const isParcelado = finalNumParcelas > 1 || data.eParcelado === true;
-  data.eParcelado = isParcelado;
-  data.numeroParcelas = isParcelado ? finalNumParcelas : 1;
-
-  // Determine final total commission value
-  let currentValComissao = parseMoneyValue(data.valorComissao);
-
-  // Reconcile: If current value is equal to single installment value (e.g. 50000) when total is 150000, fix it!
-  if (isParcelado && totalFromText > 0 && valParcelaFromText > 0) {
-    if (currentValComissao <= 0 || Math.abs(currentValComissao - valParcelaFromText) < 1) {
-      currentValComissao = totalFromText;
-    }
-  } else if (currentValComissao <= 0) {
-    if (totalFromText > 0) {
-      currentValComissao = totalFromText;
-    } else if (allMoney.length > 0) {
-      currentValComissao = Math.max(...allMoney);
-    } else if (data.valorBaseContrato && data.percentualComissao) {
-      currentValComissao = Math.round(((data.valorBaseContrato * data.percentualComissao) / 100) * 100) / 100;
-    } else if (data.valorBaseContrato) {
-      currentValComissao = Math.round((data.valorBaseContrato * 0.1) * 100) / 100;
-    }
-  }
-
-  data.valorComissao = currentValComissao;
-
-  // Extract dates from text if missing or invalid
-  let dataContratoIso = toIso(data.dataContrato);
-  let dataVencimentoNfIso = toIso(data.dataVencimentoNF);
-
-  const lines = rawText.split("\n");
-  for (const line of lines) {
-    const dMatch = line.match(/(\d{2})[\/\-](\d{2})[\/\-](\d{4})/);
-    if (dMatch) {
-      const [_, dd, mm, yyyy] = dMatch;
-      const iso = `${yyyy}-${mm}-${dd}`;
-      if (/vencimento|1ª|1a|nota fiscal|nf|primeira/i.test(line) && !dataVencimentoNfIso) {
-        dataVencimentoNfIso = iso;
-      }
-      if (/contrato|celebr|firmad|data/i.test(line) && !dataContratoIso) {
-        dataContratoIso = iso;
-      }
-    }
-  }
-
-  const allIsoDates = (rawText.match(/(\d{2})[\/\-](\d{2})[\/\-](\d{4})/g) || []).map(d => {
-    const [dd, mm, yyyy] = d.replace(/\-/g, "/").split("/");
-    return `${yyyy}-${mm}-${dd}`;
-  });
-
-  if (!dataContratoIso && allIsoDates.length > 0) dataContratoIso = allIsoDates[0];
-  if (!dataVencimentoNfIso && allIsoDates.length > 0) {
-    dataVencimentoNfIso = allIsoDates.length > 1 ? allIsoDates[1] : allIsoDates[0];
-  }
-
-  const todayIso = new Date().toISOString().split("T")[0];
-  data.dataContrato = dataContratoIso || todayIso;
-  data.dataVencimentoNF = dataVencimentoNfIso || todayIso;
-
-  // Build / Fix parcelas array
-  if (isParcelado && data.numeroParcelas > 1) {
-    const nP = data.numeroParcelas;
-    const existingParcelas = Array.isArray(data.parcelas) ? data.parcelas : [];
-
-    const basePVal = Math.floor((data.valorComissao / nP) * 100) / 100;
-    const diffCent = Math.round((data.valorComissao - (basePVal * nP)) * 100) / 100;
-
-    let [vYear, vMonth, vDay] = (data.dataVencimentoNF || todayIso).split("-").map(Number);
-    if (isNaN(vYear) || isNaN(vMonth) || isNaN(vDay)) {
-      const now = new Date();
-      vYear = now.getFullYear();
-      vMonth = now.getMonth() + 1;
-      vDay = 15;
-    }
-
-    const parcelasGenerated = [];
-    for (let i = 1; i <= nP; i++) {
-      const existingP = existingParcelas.find((p: any) => p.numeroParcela === i) || existingParcelas[i - 1];
-
-      let pVal = existingP?.valorParcela && existingP.valorParcela > 0
-        ? existingP.valorParcela
-        : (valParcelaFromText > 0 ? valParcelaFromText : (i === nP ? Math.round((basePVal + diffCent) * 100) / 100 : basePVal));
-
-      let pDate = toIso(existingP?.dataVencimento);
-      if (!pDate || !/^\d{4}-\d{2}-\d{2}$/.test(pDate)) {
-        const dt = new Date(vYear, (vMonth - 1) + (i - 1), vDay || 10);
-        const yyyy = dt.getFullYear();
-        const mm = String(dt.getMonth() + 1).padStart(2, "0");
-        const dd = String(dt.getDate()).padStart(2, "0");
-        pDate = `${yyyy}-${mm}-${dd}`;
-      }
-
-      parcelasGenerated.push({
-        numeroParcela: i,
-        valorParcela: pVal,
-        dataVencimento: pDate,
-        descricao: existingP?.descricao || `${i}ª Parcela (${i}/${nP})`
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: "gemini-helium",
+        input: input as any,
+        system_instruction: CONTRACT_SYSTEM_INSTRUCTION,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: CONTRACT_RESPONSE_SCHEMA
+        },
+        store: false
       });
+
+      const rawOutput = interaction.output_text;
+      if (!rawOutput || !rawOutput.trim()) {
+        throw new Error("A IA retornou uma resposta vazia.");
+      }
+
+      const cleaned = stripJsonFences(rawOutput);
+      return JSON.parse(cleaned);
+    } catch (err: any) {
+      lastErr = err;
+      const status = err?.status || err?.statusCode || err?.code;
+      const msg = String(err?.message || '');
+      const isTransient = status === 429 || status === 500 || status === 502 || status === 503 || status === 504 || /timeout|rate|overloaded|unavailable/i.test(msg);
+      console.error(`[Gemini Extraction Attempt ${attempt}/${maxAttempts} Failed]:`, msg);
+      if (attempt < maxAttempts && isTransient) {
+        await new Promise((r) => setTimeout(r, 1200));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr || new Error("Falha ao consultar a IA para leitura do contrato.");
+}
+
+function getFriendlyGeminiError(err: any): { status: number; message: string } {
+  const status = err?.status || err?.statusCode;
+  const msg = String(err?.message || '');
+  if (status === 429 || /quota|rate/i.test(msg)) {
+    return { status: 429, message: "Limite temporário de leituras atingido. Aguarde alguns segundos e tente novamente." };
+  }
+  if (status === 401 || status === 403 || /api[_\s]?key/i.test(msg)) {
+    return { status: 503, message: "Serviço de leitura temporariamente indisponível por configuração da chave no servidor." };
+  }
+  if (/json/i.test(msg)) {
+    return { status: 502, message: "Não foi possível estruturar os dados lidos. Tente enviar um recorte mais claro do contrato ou das parcelas." };
+  }
+  return { status: 502, message: `Não foi possível analisar o conteúdo agora: ${msg || 'tente novamente em instantes.'}` };
+}
+
+function normalizeContractExtraction(raw: any): any {
+  const data: any = { ...(raw || {}) };
+
+  const clube = cleanOptionalText(data.clube);
+  const atleta = cleanOptionalText(data.atleta);
+  const clienteNome = cleanOptionalText(data.clienteNome) || clube;
+  const tipoContrato = cleanOptionalText(data.tipoContrato);
+  const numeroContrato = cleanOptionalText(data.numeroContrato);
+  const clienteCnpjCpf = cleanOptionalText(data.clienteCnpjCpf);
+  const servicoDescricao = cleanOptionalText(data.servicoDescricao);
+  const observacoes = cleanOptionalText(data.observacoes);
+  const moeda = (cleanOptionalText(data.moeda) || 'BRL').toUpperCase();
+
+  const dataContrato = normalizeToIsoDate(data.dataContrato);
+  let dataVencimentoNF = normalizeToIsoDate(data.dataVencimentoNF);
+
+  let valorComissao = Math.round(parseMoneyValue(data.valorComissao) * 100) / 100;
+  const valorBaseContrato = Math.round(parseMoneyValue(data.valorBaseContrato) * 100) / 100;
+  const percentualComissao = parseMoneyValue(data.percentualComissao);
+
+  // Normalize extracted parcelas array without discarding exact dates/amounts
+  const rawParcelas = Array.isArray(data.parcelas) ? data.parcelas : [];
+  let parcelas: Array<{ numeroParcela: number; valorParcela: number; dataVencimento: string; descricao: string }> = rawParcelas
+    .map((p: any, idx: number) => ({
+      numeroParcela: Number.isInteger(Number(p?.numeroParcela)) && Number(p.numeroParcela) > 0 ? Number(p.numeroParcela) : idx + 1,
+      valorParcela: Math.round(parseMoneyValue(p?.valorParcela) * 100) / 100,
+      dataVencimento: normalizeToIsoDate(p?.dataVencimento),
+      descricao: cleanOptionalText(p?.descricao)
+    }))
+    .filter((p: any) => p.valorParcela > 0 || p.dataVencimento);
+
+  // Sort by numeroParcela and re-index sequentially if needed
+  parcelas.sort((a, b) => a.numeroParcela - b.numeroParcela);
+
+  const declaredCount = Number.isInteger(Number(data.numeroParcelas)) && Number(data.numeroParcelas) > 0
+    ? Math.min(Number(data.numeroParcelas), 120)
+    : 1;
+
+  // Fill missing due dates relative to previous valid date (or dataVencimentoNF) using safe month math
+  const anchorDate =
+    parcelas.find((p) => p.dataVencimento)?.dataVencimento ||
+    dataVencimentoNF ||
+    '';
+
+  if (parcelas.length > 0) {
+    let lastValidDate = anchorDate;
+    let lastValidIdx = parcelas.findIndex((p) => p.dataVencimento === anchorDate);
+    if (lastValidIdx < 0) lastValidIdx = 0;
+
+    parcelas = parcelas.map((p, idx) => {
+      let dueDate = p.dataVencimento;
+      if (!dueDate && lastValidDate) {
+        dueDate = addMonthsPreservingDayServer(lastValidDate, idx - lastValidIdx);
+      }
+      if (dueDate) {
+        lastValidDate = dueDate;
+        lastValidIdx = idx;
+      }
+      return {
+        numeroParcela: idx + 1,
+        valorParcela: p.valorParcela,
+        dataVencimento: dueDate,
+        descricao: p.descricao || (parcelas.length > 1 ? `${idx + 1}ª Parcela (${idx + 1}/${parcelas.length})` : 'Parcela Única (1/1)')
+      };
+    });
+
+    // If all installments have positive values, trust their exact sum as valorComissao
+    const allHaveValue = parcelas.every((p) => p.valorParcela > 0);
+    const sumParcelas = Math.round(parcelas.reduce((acc, p) => acc + p.valorParcela, 0) * 100) / 100;
+    if (allHaveValue && sumParcelas > 0) {
+      valorComissao = sumParcelas;
+    } else if (!allHaveValue && valorComissao > 0) {
+      const baseVal = Math.floor((valorComissao / parcelas.length) * 100) / 100;
+      const diffCents = Math.round((valorComissao - baseVal * parcelas.length) * 100) / 100;
+      parcelas = parcelas.map((p, idx) => ({
+        ...p,
+        valorParcela: p.valorParcela > 0
+          ? p.valorParcela
+          : (idx === parcelas.length - 1 ? Math.round((baseVal + diffCents) * 100) / 100 : baseVal)
+      }));
     }
 
-    data.parcelas = parcelasGenerated;
-    data.dataVencimentoNF = parcelasGenerated[0].dataVencimento;
-  } else {
-    // Single payment
-    data.parcelas = [{
+    if (parcelas[0]?.dataVencimento) {
+      dataVencimentoNF = parcelas[0].dataVencimento;
+    }
+  } else if (declaredCount > 1 && valorComissao > 0) {
+    // Gemini reported count + total without expanding individual items
+    const baseVal = Math.floor((valorComissao / declaredCount) * 100) / 100;
+    const diffCents = Math.round((valorComissao - baseVal * declaredCount) * 100) / 100;
+    parcelas = Array.from({ length: declaredCount }, (_, idx) => ({
+      numeroParcela: idx + 1,
+      valorParcela: idx === declaredCount - 1 ? Math.round((baseVal + diffCents) * 100) / 100 : baseVal,
+      dataVencimento: anchorDate ? addMonthsPreservingDayServer(anchorDate, idx) : '',
+      descricao: `${idx + 1}ª Parcela (${idx + 1}/${declaredCount})`
+    }));
+    if (parcelas[0]?.dataVencimento) {
+      dataVencimentoNF = parcelas[0].dataVencimento;
+    }
+  } else if (valorComissao > 0 || dataVencimentoNF) {
+    parcelas = [{
       numeroParcela: 1,
-      valorParcela: data.valorComissao,
-      dataVencimento: data.dataVencimentoNF,
-      descricao: "Parcela Única (1/1)"
+      valorParcela: valorComissao,
+      dataVencimento: dataVencimentoNF,
+      descricao: 'Parcela Única (1/1)'
     }];
   }
 
-  // Fallbacks for clube / atleta / cliente
-  if (!data.clube) data.clube = data.clienteNome || "Clube Identificado";
-  if (!data.atleta) data.atleta = "-";
-  if (!data.clienteNome) data.clienteNome = data.clube;
+  const finalNumParcelas = Math.max(1, parcelas.length || declaredCount);
+  const isPaymentOnly = Boolean(data.isPaymentOnly) || (!clube && !atleta && !dataContrato && !tipoContrato);
 
-  return data;
+  return {
+    isPaymentOnly,
+    numeroContrato,
+    clienteNome,
+    clube,
+    atleta,
+    tipoContrato,
+    dataContrato,
+    clienteCnpjCpf,
+    servicoDescricao,
+    moeda,
+    valorBaseContrato,
+    percentualComissao,
+    valorComissao,
+    dataVencimentoNF,
+    eParcelado: finalNumParcelas > 1,
+    numeroParcelas: finalNumParcelas,
+    parcelas,
+    observacoes
+  };
 }
 
-// Endpoint: Analyze PDF Contract using Gemini AI & pdf-parse fallback
+// Endpoint: Analyze PDF Contract using Gemini Interactions API (multimodal document + pdf-parse text aid)
 app.post("/api/contracts/analyze", (req, res, next) => {
   upload.single("pdfFile")(req, res, (err) => {
     if (err) {
@@ -315,11 +473,23 @@ app.post("/api/contracts/analyze", (req, res, next) => {
 }, async (req: express.Request, res: express.Response) => {
   try {
     const file = req.file;
-    if (!file) {
-      return res.status(400).json({ error: "Nenhum arquivo PDF foi enviado." });
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      return res.status(400).json({ error: "Nenhum arquivo PDF válido foi enviado." });
     }
 
-    // 1. Extract raw text from PDF using pdf-parse safely
+    const isPdf = file.mimetype === 'application/pdf' || /\.pdf$/i.test(file.originalname || '');
+    if (!isPdf) {
+      return res.status(400).json({ error: "Formato inválido. Selecione um arquivo PDF (.pdf)." });
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        error: "Serviço de leitura de PDF indisponível: chave da IA não configurada no servidor."
+      });
+    }
+
+    // Extract raw text via pdf-parse when available as supplementary cross-check
     let pdfText = "";
     try {
       const parseFunc = typeof pdfParse === "function" ? pdfParse : (pdfParse?.default || pdfParse?.PDFParse);
@@ -327,608 +497,109 @@ app.post("/api/contracts/analyze", (req, res, next) => {
         const pdfData = await parseFunc(file.buffer);
         pdfText = pdfData?.text ? pdfData.text.trim() : "";
       }
-      console.log(`\n==================== [PDF ANALYZE ENDPOINT] ====================`);
-      console.log(`[PDF EXTRACTION] PDF parse extraiu ${pdfText.length} caracteres do arquivo "${file.originalname}" (${file.size} bytes)`);
-      console.log(`--- [1. TEXTO BRUTO EXTRAÍDO VIA PDF-PARSE (Amostra)] ---`);
-      if (pdfText) {
-        console.log(pdfText.length > 5000 ? `${pdfText.substring(0, 5000)}\n... [restante do texto truncado no log: total ${pdfText.length} chars]` : pdfText);
-      } else {
-        console.log("(Nenhum texto foi extraído pelo pdf-parse - PDF pode ser baseado em imagem ou protegido)");
-      }
-      console.log(`----------------------------------------------------------------`);
-    } catch (pdfErr) {
-      console.warn("[PDF EXTRACTION] Aviso ao extrair texto do PDF com pdf-parse:", pdfErr);
+      console.log(`[PDF ANALYZE] "${file.originalname}" (${file.size} bytes) - pdf-parse: ${pdfText.length} chars`);
+    } catch (pdfErr: any) {
+      console.warn("[PDF ANALYZE] pdf-parse aviso (seguindo com leitura visual multimodal):", pdfErr?.message || pdfErr);
     }
 
     const base64Pdf = file.buffer.toString("base64");
-    const mimeType = "application/pdf";
+    const todayIso = formatLocalIsoDate(new Date());
 
-    let extractedData: any = null;
+    const promptText = `Analise TODAS as páginas do contrato PDF em anexo (inclusive tabelas, anexos, quadros resumo e páginas digitalizadas/imagem).
+Data de referência atual: ${todayIso}.
+Arquivo: ${file.originalname}
+${pdfText.length > 40 ? `\nTEXTO EXTRAÍDO COMO APOIO (confira sempre contra o PDF visual, especialmente tabelas e datas):\n"""\n${pdfText.substring(0, 30000)}\n"""\n` : '\nObservação: Este PDF parece ser digitalizado/imagem; leia diretamente cada página visualmente com máxima atenção.\n'}
+Extraia clube, atleta, contratante, CNPJ/CPF, tipo do contrato, data do contrato, valor total da comissão (soma das parcelas), moeda e TODAS as parcelas com seus valores e datas exatas de vencimento.`;
 
-    // 2. Gemini AI analysis with custom key header support & multimodal inlineData PDF
-    const ai = getGeminiClient(req);
-    if (ai) {
-      const prompt = `Você é um analista especialista em auditoria e análise de contratos de futebol e intermediação esportiva da MMB Sports.
-Analise com ATENÇÃO TOTAL todas as páginas do documento PDF fornecido em anexo e extraia as informações EXATAMENTE como constam no contrato.
-
-${pdfText && pdfText.length > 50 ? `TEXTO EXTRAÍDO DO PDF PARA CONFERÊNCIA:\n"""\n${pdfText.substring(0, 20000)}\n"""\n` : ''}
-
-REGRAS RÍGIDAS DE PREENCHIMENTO DOS 6 CAMPOS PRINCIPAIS:
-
-1. CLUBE ("clube"):
-   - Nome oficial do Clube de Futebol ou Agremiação Esportiva participante, contratante ou objeto da intermediação (Ex: CR Flamengo, SE Palmeiras, São Paulo FC, Fluminense, Santos FC, Grêmio, Athletico Paranaense, Chelsea FC, etc.).
-   - Se o documento trouxer o nome do atleta colado ao clube (ex: "Flamengo - Gabigol"), coloque AQUI APENAS "CR Flamengo".
-   - NUNCA inclua o nome do atleta neste campo.
-
-2. ATLETA ("atleta"):
-   - Nome completo ou nome profissional do Atleta / Jogador de Futebol mencionado no contrato (Ex: Gabriel Barbosa, Eduardo Pereira Rodrigues (Dudu), Jhon Arias, etc.).
-   - NUNCA coloque o nome do clube ou empresa no campo do atleta.
-   - Se o contrato for institucional sem atleta específico, coloque "Geral".
-
-3. VALOR DA COMISSÃO ("valorComissao") E DO CONTRATO ("valorBaseContrato", "percentualComissao"):
-   - "valorComissao": VALOR TOTAL GLOBAL DA COMISSÃO devida em R$ (número decimal puro, ex: 150000.00). 
-     * ATENÇÃO CRÍTICA: Se o contrato especifica que a comissão será paga em parcelas (ex: "3 parcelas de R$ 50.000,00" ou "6x de R$ 25.000,00"), o "valorComissao" É A SOMA TOTAL DE TODAS AS PARCELAS (150000.00). JAMAIS informe apenas o valor de 1 parcela no valorComissao total!
-   - "valorBaseContrato": Valor global/bruto do contrato de trabalho, transferência, patrocínio ou transação em R$ (ex: 1500000.00).
-   - "percentualComissao": Percentual de comissão acordado (ex: 10.0 para 10%).
-
-4. PARCELAS ("eParcelado", "numeroParcelas", "parcelas"):
-   - "eParcelado": boolean (true se houver 2 ou mais parcelas; false se for pagamento único/à vista).
-   - "numeroParcelas": Número total de parcelas (ex: 1, 2, 3, 4, 6, 12, 24...).
-   - "parcelas": Array com todas as parcelas detalhadas na cláusula de pagamento ou tabela do contrato:
-     cada objeto contendo:
-     - "numeroParcela": 1, 2, 3...
-     - "valorParcela": valor numérico em R$ de CADA parcela (ex: 50000.00)
-     - "dataVencimento": data de vencimento da parcela no formato "YYYY-MM-DD"
-     - "descricao": descrição (ex: "1ª Parcela", "2ª Parcela")
-
-5. DATA DE INÍCIO DAS NOTAS FISCAIS / VENCIMENTO DA 1ª NF ("dataVencimentoNF"):
-   - Data de vencimento ou prazo limite da PRIMEIRA Nota Fiscal / 1ª Parcela no formato "YYYY-MM-DD" (ex: "2026-02-15").
-   - Se houver parcelamento, a "dataVencimentoNF" DEVE ser rigorosamente igual à data de vencimento da 1ª parcela.
-
-6. DATA DO CONTRATO ("dataContrato"):
-   - Data de celebração, assinatura ou início de vigência do contrato no formato "YYYY-MM-DD" (ex: "2026-01-20").
-
-CAMPOS COMPLEMENTARES:
-- "numeroContrato": Identificador do contrato/código (ex: "CT-2026/01" ou número da página de rosto).
-- "clienteNome": Nome/Razão Social do Contratante/Pagador (se for o próprio clube, coloque o nome do clube; se for uma empresa/agência pagadora, coloque a razão social da empresa).
-- "tipoContrato": Tipo do contrato (ex: "Intermediação de Transferência", "Renovação Contratual", "Representação Esportiva", "Direitos de Imagem", "Patrocínio").
-- "clienteCnpjCpf": CNPJ ou CPF do contratante pagador com pontuação se disponível.
-- "servicoDescricao": Descrição concisa do serviço ou objeto do contrato.
-- "observacoes": Resumo claro das condições e prazos de pagamento estipulados no contrato.`;
-
-      const responseSchema = {
-        type: Type.OBJECT,
-        properties: {
-          numeroContrato: { type: Type.STRING },
-          clienteNome: { type: Type.STRING },
-          clube: { type: Type.STRING },
-          atleta: { type: Type.STRING },
-          tipoContrato: { type: Type.STRING },
-          dataContrato: { type: Type.STRING },
-          numeroNF: { type: Type.STRING },
-          clienteCnpjCpf: { type: Type.STRING },
-          servicoDescricao: { type: Type.STRING },
-          valorBaseContrato: { type: Type.NUMBER },
-          percentualComissao: { type: Type.NUMBER },
-          valorComissao: { type: Type.NUMBER },
-          dataVencimentoNF: { type: Type.STRING },
-          eParcelado: { type: Type.BOOLEAN },
-          numeroParcelas: { type: Type.INTEGER },
-          parcelas: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                numeroParcela: { type: Type.INTEGER },
-                valorParcela: { type: Type.NUMBER },
-                dataVencimento: { type: Type.STRING },
-                descricao: { type: Type.STRING }
-              }
-            }
-          },
-          observacoes: { type: Type.STRING },
+    try {
+      const rawExtracted = await callGeminiContractExtraction(ai, [
+        {
+          type: "document",
+          mime_type: "application/pdf",
+          data: base64Pdf
+        },
+        {
+          type: "text",
+          text: promptText
         }
-      };
+      ]);
 
-      try {
-        console.log(`Analisando contrato PDF (${file.originalname}, ${file.size} bytes) via Gemini 3.6 Flash multimodal...`);
-        
-        let response: any = null;
-        try {
-          response = await ai.models.generateContent({
-            model: "gemini-3.6-flash",
-            contents: [
-              {
-                role: "user",
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType,
-                      data: base64Pdf,
-                    },
-                  },
-                  {
-                    text: prompt,
-                  },
-                ],
-              }
-            ],
-            config: {
-              responseMimeType: "application/json",
-              responseSchema,
-            },
-          });
-        } catch (mErr: any) {
-          console.warn("Tentando alias alternativo gemini-flash-latest devido a erro com gemini-3.6-flash:", mErr?.message || mErr);
-          response = await ai.models.generateContent({
-            model: "gemini-flash-latest",
-            contents: [
-              {
-                role: "user",
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType,
-                      data: base64Pdf,
-                    },
-                  },
-                  {
-                    text: prompt,
-                  },
-                ],
-              }
-            ],
-            config: {
-              responseMimeType: "application/json",
-              responseSchema,
-            },
-          });
-        }
+      const normalized = normalizeContractExtraction(rawExtracted);
+      console.log(`[PDF ANALYZE] Extraído com sucesso: clube="${normalized.clube}", atleta="${normalized.atleta}", total=${normalized.valorComissao}, parcelas=${normalized.parcelas.length}`);
 
-        if (response && response.text) {
-          console.log(`--- [2. RESPOSTA JSON BRUTA GERADA PELO GEMINI (Antes do Parse)] ---`);
-          console.log(response.text);
-          console.log(`-------------------------------------------------------------------`);
-
-          extractedData = JSON.parse(response.text);
-
-          console.log(`--- [3. DADOS EXTRAÍDOS E ESTRUTURADOS COM SUCESSO] ---`);
-          console.log(JSON.stringify(extractedData, null, 2));
-          console.log(`===================================================================\n`);
-        } else {
-          console.warn("[GEMINI RESPONSE WARNING] A resposta do modelo Gemini veio vazia (sem response.text).");
-        }
-      } catch (geminiErr: any) {
-        console.error("❌ ERRO na análise do PDF com a IA Gemini:", geminiErr?.message || geminiErr);
-        if (geminiErr?.stack) console.error(geminiErr.stack);
-      }
-    }
-
-    // 3. Fallback: Parse PDF text with regex if Gemini was unavailable or yielded empty response
-    if (!extractedData || !extractedData.clienteNome) {
-      console.log("Executando extração alternativa via regex no texto do PDF...");
-
-      // Regex heuristics for common patterns
-      const cnpjMatch = pdfText.match(/\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/) || pdfText.match(/\d{3}\.\d{3}\.\d{3}-\d{2}/);
-      const cnpj = cnpjMatch ? cnpjMatch[0] : "";
-
-      const contratoMatch = pdfText.match(/(?:contrato|instrumento|ct|nº|n°)\s*(?:de\s*)?(?:nº|n°)?\s*:?\s*([A-Z0-9\.\-\/]{3,20})/i);
-      const numeroContrato = contratoMatch ? contratoMatch[1].trim() : `CT-${file.originalname.replace(/\.pdf$/i, '')}`;
-
-      // Search values R$
-      const moneyMatches = pdfText.match(/R\$\s*[\d\.\,]+/gi) || [];
-      let parsedValues: number[] = [];
-      moneyMatches.forEach(m => {
-        const cleaned = m.replace(/R\$\s*/i, '').replace(/\./g, '').replace(',', '.');
-        const num = parseFloat(cleaned);
-        if (!isNaN(num) && num > 0) parsedValues.push(num);
+      return res.json({
+        success: true,
+        source: "gemini",
+        textChars: pdfText.length,
+        filename: file.originalname,
+        data: normalized
       });
-
-      const maxVal = parsedValues.length > 0 ? Math.max(...parsedValues) : 10000;
-      const minVal = parsedValues.length > 1 ? Math.min(...parsedValues) : maxVal * 0.1;
-
-      // Search percentages %
-      const pctMatch = pdfText.match(/(\d+(?:[\.,]\d+)?)\s*%/);
-      const percentual = pctMatch ? parseFloat(pctMatch[1].replace(',', '.')) : 10.0;
-
-      // Search dates (DD/MM/YYYY)
-      const dateMatch = pdfText.match(/(\d{2})\/(\d{2})\/(\d{4})/);
-      let dataVencFormatted = new Date().toISOString().split("T")[0];
-
-      if (dateMatch) {
-        const [_, dd, mm, yyyy] = dateMatch;
-        dataVencFormatted = `${yyyy}-${mm}-${dd}`;
-      }
-
-      // Try extract client name from text lines or filename
-      const cleanFileName = file.originalname.replace(/\.pdf$/i, '').replace(/_/g, ' ').trim();
-      const lines = pdfText.split('\n').map(l => l.trim()).filter(l => l.length > 3);
-      let clienteNome = "";
-      for (const line of lines) {
-        if (/contratante|cliente|empresa|razao social|clube|atleta/i.test(line)) {
-          clienteNome = line.replace(/contratante|cliente|razao social|:/gi, '').trim();
-          if (clienteNome.length > 3) break;
-        }
-      }
-
-      if (!clienteNome || clienteNome.length < 3) {
-        clienteNome = cleanFileName || "Cliente / Contratante";
-      }
-
-      // Regex heuristics for parcelas
-      const parcelasMatch = pdfText.match(/(\d+)\s*(?:x|vezes|parcelas|prestações)/i) || pdfText.match(/parcelad[oa]\s*em\s*(\d+)/i);
-      const numParcelasRegex = parcelasMatch ? parseInt(parcelasMatch[1], 10) : 1;
-
-      extractedData = {
-        numeroContrato,
-        clienteNome: clienteNome.substring(0, 80),
-        clienteCnpjCpf: cnpj,
-        servicoDescricao: "Prestação de Serviços / Comissionamento (Extraído do PDF)",
-        valorBaseContrato: maxVal,
-        percentualComissao: percentual,
-        valorComissao: (maxVal * (percentual / 100)) || minVal,
-        dataVencimentoNF: dataVencFormatted,
-        eParcelado: numParcelasRegex > 1,
-        numeroParcelas: numParcelasRegex,
-        observacoes: pdfText.length > 0 
-          ? `Texto extraído do PDF (${pdfText.length} caracteres).`
-          : "PDF processado com sucesso."
-      };
+    } catch (geminiErr: any) {
+      const friendly = getFriendlyGeminiError(geminiErr);
+      return res.status(friendly.status).json({ error: friendly.message });
     }
-
-    // 4. Normalize dates strictly to YYYY-MM-DD
-    extractedData.dataContrato = normalizeToIsoDate(extractedData.dataContrato);
-    extractedData.dataVencimentoNF = normalizeToIsoDate(extractedData.dataVencimentoNF);
-
-    if (Array.isArray(extractedData.parcelas)) {
-      extractedData.parcelas = extractedData.parcelas.map((p: any) => ({
-        ...p,
-        dataVencimento: normalizeToIsoDate(p.dataVencimento)
-      }));
-    }
-
-    // 5. Normalize defaults & generate parcelas array safely
-    if (!extractedData.clienteNome || extractedData.clienteNome.length < 2) {
-      extractedData.clienteNome = file.originalname.replace(/\.pdf$/i, '').replace(/_/g, ' ').trim() || "Cliente / Contratante";
-    }
-
-    if (!extractedData.valorComissao && extractedData.valorBaseContrato && extractedData.percentualComissao) {
-      extractedData.valorComissao = Math.round(((extractedData.valorBaseContrato * extractedData.percentualComissao) / 100) * 100) / 100;
-    }
-
-    if (!extractedData.dataVencimentoNF) {
-      const defaultDate = new Date();
-      defaultDate.setDate(defaultDate.getDate() + 7);
-      extractedData.dataVencimentoNF = defaultDate.toISOString().split("T")[0];
-    }
-
-    const totalParcelas = extractedData.numeroParcelas || (extractedData.parcelas?.length) || (extractedData.eParcelado ? 2 : 1);
-    if (totalParcelas > 1 || extractedData.eParcelado) {
-      extractedData.eParcelado = true;
-      extractedData.numeroParcelas = Math.min(Math.max(totalParcelas, 1), 120);
-
-      const totalComissao = Math.round((extractedData.valorComissao || 0) * 100) / 100;
-      const valorBaseParcela = Math.floor((totalComissao / totalParcelas) * 100) / 100;
-      const diffRounding = Math.round((totalComissao - (valorBaseParcela * totalParcelas)) * 100) / 100;
-
-      const existingParcelas = extractedData.parcelas || [];
-      
-      let [vYear, vMonth, vDay] = (extractedData.dataVencimentoNF || '').split('-').map(Number);
-      if (isNaN(vYear) || isNaN(vMonth) || isNaN(vDay)) {
-        const now = new Date();
-        vYear = now.getFullYear();
-        vMonth = now.getMonth() + 1;
-        vDay = 10;
-      }
-
-      const parcelasGenerated = [];
-      for (let i = 1; i <= extractedData.numeroParcelas; i++) {
-        const existingP = existingParcelas[i - 1];
-        
-        let valP = existingP?.valorParcela && existingP.valorParcela > 0 
-          ? existingP.valorParcela 
-          : (i === extractedData.numeroParcelas ? Math.round((valorBaseParcela + diffRounding) * 100) / 100 : valorBaseParcela);
-
-        let dateStr = normalizeToIsoDate(existingP?.dataVencimento);
-        if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-          const dt = new Date(vYear, (vMonth - 1) + (i - 1), vDay || 10);
-          const yyyy = dt.getFullYear();
-          const mm = String(dt.getMonth() + 1).padStart(2, '0');
-          const dd = String(dt.getDate()).padStart(2, '0');
-          dateStr = `${yyyy}-${mm}-${dd}`;
-        }
-
-        parcelasGenerated.push({
-          numeroParcela: i,
-          valorParcela: valP,
-          dataVencimento: dateStr,
-          descricao: existingP?.descricao || `Parcela ${i}/${extractedData.numeroParcelas}`
-        });
-      }
-
-      extractedData.parcelas = parcelasGenerated;
-
-      // Set dataVencimentoNF to 1st installment date
-      if (parcelasGenerated.length > 0 && parcelasGenerated[0].dataVencimento) {
-        extractedData.dataVencimentoNF = parcelasGenerated[0].dataVencimento;
-      }
-    }
-
-    extractedData = enrichAndNormalizeContractResult(extractedData, pdfText);
-
-    return res.json({
-      success: true,
-      data: extractedData,
-      filename: file.originalname
-    });
-
   } catch (error: any) {
     console.error("Erro geral no endpoint /api/contracts/analyze:", error);
     return res.status(500).json({
-      error: "Ocorreu um erro ao processar este PDF.",
-      details: error.message || String(error)
+      error: "Ocorreu um erro inesperado ao processar este PDF.",
+      details: error?.message || String(error)
     });
   }
 });
 
-// Endpoint para processamento e reconhecimento direto de texto colado do contrato
+// Endpoint: Analyze pasted contract text OR payment-only installment snippet
 app.post("/api/contracts/analyze-text", express.json({ limit: "10mb" }), async (req: express.Request, res: express.Response) => {
   try {
     const { contractText } = req.body || {};
     if (!contractText || typeof contractText !== "string" || !contractText.trim()) {
-      return res.status(400).json({ error: "Nenhum texto de contrato foi fornecido para análise." });
+      return res.status(400).json({ error: "Cole o texto do contrato ou a parte dos pagamentos antes de analisar." });
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        error: "Serviço de leitura de texto indisponível: chave da IA não configurada no servidor."
+      });
     }
 
     const trimmedText = contractText.trim();
-    console.log(`\n==================== [TEXT ANALYZE ENDPOINT] ====================`);
-    console.log(`[TEXT EXTRACTION] Recebido texto do contrato com ${trimmedText.length} caracteres.`);
+    const todayIso = formatLocalIsoDate(new Date());
+    console.log(`[TEXT ANALYZE] Recebidos ${trimmedText.length} caracteres.`);
 
-    let extractedData: any = null;
+    const promptText = `Analise o trecho abaixo. Ele pode ser um contrato completo OU APENAS a cláusula/tabela/lista de pagamentos e parcelas.
+Data de referência atual: ${todayIso}.
 
-    const ai = getGeminiClient(req);
-    if (ai) {
-      const prompt = `Você é um analista especialista em auditoria e análise de contratos de futebol e intermediação esportiva da MMB Sports.
-Analise com ATENÇÃO TOTAL o texto do contrato fornecido abaixo e extraia as informações EXATAMENTE como constam no documento.
-
-TEXTO DO CONTRATO FORNECIDO:
+TRECHO FORNECIDO:
 """
 ${trimmedText.substring(0, 30000)}
 """
 
-REGRAS RÍGIDAS DE PREENCHIMENTO DOS CAMPOS PRINCIPAIS:
+Instruções adicionais:
+- Se o trecho contiver APENAS pagamentos/parcelas/vencimentos (sem clube, atleta ou cabeçalho), marque "isPaymentOnly": true e deixe "clube", "atleta", "clienteNome", "tipoContrato", "dataContrato", "numeroContrato" e "clienteCnpjCpf" como string vazia "".
+- Extraia TODAS as parcelas com exatidão (valores diferentes ou iguais, datas exatas, ou datas mensais/bimestrais/trimestrais geradas a partir do 1º vencimento quando indicado).
+- "valorComissao" deve ser a soma exata de todas as parcelas.
+- Se uma parcela citar apenas mês/ano (ex: "abril/2026" ou "todo dia 10 a partir de maio/2026"), use o dia informado (ou dia 01 se nenhum dia for especificado) no formato YYYY-MM-DD e explique em "observacoes".`;
 
-1. CLUBE ("clube"):
-   - Nome oficial do Clube de Futebol ou Agremiação Esportiva participante, contratante ou objeto da intermediação (Ex: CR Flamengo, SE Palmeiras, São Paulo FC, Fluminense, Santos FC, Grêmio, Athletico Paranaense, Chelsea FC, etc.).
-   - Se o documento trouxer o nome do atleta colado ao clube (ex: "Flamengo - Gabigol"), coloque AQUI APENAS "CR Flamengo".
-   - NUNCA inclua o nome do atleta neste campo.
+    try {
+      const rawExtracted = await callGeminiContractExtraction(ai, promptText);
+      const normalized = normalizeContractExtraction(rawExtracted);
+      console.log(`[TEXT ANALYZE] Extraído com sucesso (paymentOnly=${normalized.isPaymentOnly}): clube="${normalized.clube}", total=${normalized.valorComissao}, parcelas=${normalized.parcelas.length}`);
 
-2. ATLETA ("atleta"):
-   - Nome completo ou nome profissional do Atleta / Jogador de Futebol mencionado no contrato (Ex: Gabriel Barbosa, Eduardo Pereira Rodrigues (Dudu), Jhon Arias, etc.).
-   - NUNCA coloque o nome do clube ou empresa no campo do atleta.
-   - Se o contrato for institucional sem atleta específico, coloque "Geral".
-
-3. VALOR DA COMISSÃO ("valorComissao") E DO CONTRATO ("valorBaseContrato", "percentualComissao"):
-   - "valorComissao": VALOR TOTAL GLOBAL DA COMISSÃO devida em R$ (número decimal puro, ex: 150000.00). 
-     * ATENÇÃO CRÍTICA: Se o contrato especifica que a comissão será paga em parcelas (ex: "3 parcelas de R$ 50.000,00" ou "6x de R$ 25.000,00"), o "valorComissao" É A SOMA TOTAL DE TODAS AS PARCELAS (150000.00). JAMAIS informe apenas o valor de 1 parcela no valorComissao total!
-   - "valorBaseContrato": Valor global/bruto do contrato de trabalho, transferência, patrocínio ou transação em R$ (ex: 1500000.00).
-   - "percentualComissao": Percentual de comissão acordado (ex: 10.0 para 10%).
-
-4. PARCELAS ("eParcelado", "numeroParcelas", "parcelas"):
-   - "eParcelado": boolean (true se houver 2 ou mais parcelas; false se for pagamento único/à vista).
-   - "numeroParcelas": Número total de parcelas (ex: 1, 2, 3, 4, 6, 12, 24...).
-   - "parcelas": Array com todas as parcelas detalhadas na cláusula de pagamento ou tabela do contrato:
-     cada objeto contendo:
-     - "numeroParcela": 1, 2, 3...
-     - "valorParcela": valor numérico em R$ de CADA parcela (ex: 50000.00)
-     - "dataVencimento": data de vencimento da parcela no formato "YYYY-MM-DD"
-     - "descricao": descrição (ex: "1ª Parcela", "2ª Parcela")
-
-5. DATA DE INÍCIO DAS NOTAS FISCAIS / VENCIMENTO DA 1ª NF ("dataVencimentoNF"):
-   - Data de vencimento ou prazo limite da PRIMEIRA Nota Fiscal / 1ª Parcela no formato "YYYY-MM-DD" (ex: "2026-02-15").
-   - Se houver parcelamento, a "dataVencimentoNF" DEVE ser rigorosamente igual à data de vencimento da 1ª parcela.
-
-6. DATA DO CONTRATO ("dataContrato"):
-   - Data de celebração, assinatura ou início de vigência do contrato no formato "YYYY-MM-DD" (ex: "2026-01-20").
-
-CAMPOS COMPLEMENTARES:
-- "numeroContrato": Identificador do contrato/código (ex: "CT-2026/01").
-- "clienteNome": Nome/Razão Social do Contratante/Pagador.
-- "tipoContrato": Tipo do contrato (ex: "Intermediação de Transferência", "Renovação Contratual").
-- "clienteCnpjCpf": CNPJ ou CPF do contratante.
-- "servicoDescricao": Descrição do serviço.
-- "observacoes": Resumo claro das condições e prazos de pagamento.`;
-
-      const responseSchema = {
-        type: Type.OBJECT,
-        properties: {
-          numeroContrato: { type: Type.STRING },
-          clienteNome: { type: Type.STRING },
-          clube: { type: Type.STRING },
-          atleta: { type: Type.STRING },
-          tipoContrato: { type: Type.STRING },
-          dataContrato: { type: Type.STRING },
-          numeroNF: { type: Type.STRING },
-          clienteCnpjCpf: { type: Type.STRING },
-          servicoDescricao: { type: Type.STRING },
-          valorBaseContrato: { type: Type.NUMBER },
-          percentualComissao: { type: Type.NUMBER },
-          valorComissao: { type: Type.NUMBER },
-          dataVencimentoNF: { type: Type.STRING },
-          eParcelado: { type: Type.BOOLEAN },
-          numeroParcelas: { type: Type.INTEGER },
-          parcelas: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                numeroParcela: { type: Type.INTEGER },
-                valorParcela: { type: Type.NUMBER },
-                dataVencimento: { type: Type.STRING },
-                descricao: { type: Type.STRING }
-              }
-            }
-          },
-          observacoes: { type: Type.STRING },
-        }
-      };
-
-      try {
-        let response: any = null;
-        try {
-          response = await ai.models.generateContent({
-            model: "gemini-3.6-flash",
-            contents: [
-              {
-                role: "user",
-                parts: [{ text: prompt }]
-              }
-            ],
-            config: {
-              responseMimeType: "application/json",
-              responseSchema
-            }
-          });
-        } catch (mErr: any) {
-          console.warn("Aviso ao chamar gemini-3.6-flash para texto, tentando alias fallback:", mErr?.message || mErr);
-          response = await ai.models.generateContent({
-            model: "gemini-flash-latest",
-            contents: [
-              {
-                role: "user",
-                parts: [{ text: prompt }]
-              }
-            ],
-            config: {
-              responseMimeType: "application/json",
-              responseSchema
-            }
-          });
-        }
-
-        if (response && response.text) {
-          console.log(`--- [2. RESPOSTA BRUTA GEMINI PARA TEXTO COLADO] ---`);
-          console.log(response.text);
-          extractedData = JSON.parse(response.text);
-        }
-      } catch (geminiErr: any) {
-        console.error("❌ ERRO na análise do texto colado com Gemini:", geminiErr?.message || geminiErr);
-      }
-    }
-
-    // Heuristics fallback if Gemini didn't extract structured data
-    if (!extractedData || !extractedData.clienteNome) {
-      console.log("Executando extração por heurística regex no texto colado...");
-      const cnpjMatch = trimmedText.match(/\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/) || trimmedText.match(/\d{3}\.\d{3}\.\d{3}-\d{2}/);
-      const moneyMatches = trimmedText.match(/R\$\s*[\d\.\,]+/gi) || [];
-      let parsedValues: number[] = [];
-      moneyMatches.forEach(m => {
-        const cleaned = m.replace(/R\$\s*/i, '').replace(/\./g, '').replace(',', '.');
-        const num = parseFloat(cleaned);
-        if (!isNaN(num) && num > 0) parsedValues.push(num);
+      return res.json({
+        success: true,
+        source: "gemini",
+        data: normalized
       });
-
-      const maxVal = parsedValues.length > 0 ? Math.max(...parsedValues) : 50000;
-      const dateMatch = trimmedText.match(/(\d{2})\/(\d{2})\/(\d{4})/);
-      let dataVencFormatted = new Date().toISOString().split("T")[0];
-      if (dateMatch) {
-        const [_, dd, mm, yyyy] = dateMatch;
-        dataVencFormatted = `${yyyy}-${mm}-${dd}`;
-      }
-
-      extractedData = {
-        numeroContrato: `CT-${Math.floor(1000 + Math.random() * 9000)}`,
-        clienteNome: "Cliente / Contratante",
-        clube: "Clube Extraído",
-        atleta: "-",
-        tipoContrato: "Intermediação / Prestação de Serviços",
-        dataContrato: new Date().toISOString().split("T")[0],
-        numeroNF: "A EMITIR",
-        clienteCnpjCpf: cnpjMatch ? cnpjMatch[0] : "",
-        servicoDescricao: "Prestação de Serviços de Intermediação Esportiva",
-        valorBaseContrato: maxVal * 10,
-        percentualComissao: 10.0,
-        valorComissao: maxVal,
-        dataVencimentoNF: dataVencFormatted,
-        eParcelado: false,
-        numeroParcelas: 1,
-        observacoes: "Texto do contrato analisado via heurística."
-      };
+    } catch (geminiErr: any) {
+      const friendly = getFriendlyGeminiError(geminiErr);
+      return res.status(friendly.status).json({ error: friendly.message });
     }
-
-    // Normalization
-    extractedData.dataContrato = normalizeToIsoDate(extractedData.dataContrato);
-    extractedData.dataVencimentoNF = normalizeToIsoDate(extractedData.dataVencimentoNF);
-
-    if (Array.isArray(extractedData.parcelas)) {
-      extractedData.parcelas = extractedData.parcelas.map((p: any) => ({
-        ...p,
-        dataVencimento: normalizeToIsoDate(p.dataVencimento)
-      }));
-    }
-
-    // Generate parcelas array if eParcelado or numeroParcelas > 1
-    const totalParcelas = extractedData.numeroParcelas || (extractedData.parcelas?.length) || (extractedData.eParcelado ? 2 : 1);
-    if (totalParcelas > 1 || extractedData.eParcelado) {
-      extractedData.eParcelado = true;
-      extractedData.numeroParcelas = Math.min(Math.max(totalParcelas, 1), 120);
-
-      const totalComissao = Math.round((extractedData.valorComissao || 0) * 100) / 100;
-      const valorBaseParcela = Math.floor((totalComissao / totalParcelas) * 100) / 100;
-      const diffRounding = Math.round((totalComissao - (valorBaseParcela * totalParcelas)) * 100) / 100;
-
-      const existingParcelas = extractedData.parcelas || [];
-      
-      let [vYear, vMonth, vDay] = (extractedData.dataVencimentoNF || '').split('-').map(Number);
-      if (isNaN(vYear) || isNaN(vMonth) || isNaN(vDay)) {
-        const now = new Date();
-        vYear = now.getFullYear();
-        vMonth = now.getMonth() + 1;
-        vDay = 10;
-      }
-
-      const parcelasGenerated = [];
-      for (let i = 1; i <= extractedData.numeroParcelas; i++) {
-        const existingP = existingParcelas.find((p: any) => p.numeroParcela === i);
-        
-        let pVal = existingP?.valorParcela;
-        if (!pVal || isNaN(pVal) || pVal <= 0) {
-          pVal = i === 1 ? (valorBaseParcela + diffRounding) : valorBaseParcela;
-        }
-
-        let dateStr = existingP?.dataVencimento;
-        if (!dateStr) {
-          const calcMonth = vMonth - 1 + (i - 1);
-          const pDate = new Date(vYear, calcMonth, vDay);
-          dateStr = pDate.toISOString().split('T')[0];
-        }
-
-        parcelasGenerated.push({
-          numeroParcela: i,
-          valorParcela: pVal,
-          dataVencimento: dateStr,
-          descricao: existingP?.descricao || `Parcela ${i}/${extractedData.numeroParcelas}`
-        });
-      }
-
-      extractedData.parcelas = parcelasGenerated;
-      if (parcelasGenerated.length > 0 && parcelasGenerated[0].dataVencimento) {
-        extractedData.dataVencimentoNF = parcelasGenerated[0].dataVencimento;
-      }
-    }
-
-    if (!extractedData.clube) extractedData.clube = extractedData.clienteNome || "Clube Não Identificado";
-    if (!extractedData.atleta) extractedData.atleta = "-";
-    if (!extractedData.clienteNome) extractedData.clienteNome = extractedData.clube;
-
-    extractedData = enrichAndNormalizeContractResult(extractedData, trimmedText);
-
-    return res.json({
-      success: true,
-      data: extractedData
-    });
   } catch (err: any) {
     console.error("Erro no endpoint /api/contracts/analyze-text:", err);
-    return res.status(500).json({ error: "Erro interno ao processar texto do contrato.", details: err?.message });
+    return res.status(500).json({
+      error: "Erro interno ao processar o texto.",
+      details: err?.message
+    });
   }
 });
 
