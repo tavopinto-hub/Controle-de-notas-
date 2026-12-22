@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { CommissionRecord, GoogleSheetSettings } from '../types';
 import { googleSignIn, getAuthEnvironmentInfo } from '../lib/googleAuth';
+import { testWebAppDirectly } from '../utils/sheetsClient';
 import {
   copyDataToClipboardForSheets,
   copyRowsOnlyToClipboardForSheets,
@@ -91,6 +92,13 @@ export const SyncView: React.FC<SyncViewProps> = ({
   };
 
   const testWebAppUrl = async (urlToTest: string): Promise<{ ok: boolean; text: string }> => {
+    const direct = await testWebAppDirectly(urlToTest);
+    if (direct.ok) {
+      return {
+        ok: true,
+        text: direct.message || `Conexão confirmada! Aba "${direct.sheetName || 'ativa'}" (${direct.rowCount ?? 0} linhas).`
+      };
+    }
     try {
       const res = await fetch('/api/sheets/test-webapp', {
         method: 'POST',
@@ -104,22 +112,22 @@ export const SyncView: React.FC<SyncViewProps> = ({
       } catch {
         data = null;
       }
-      if (!res.ok || !data?.success) {
+      if (res.ok && data?.success) {
         return {
-          ok: false,
-          text: data?.error || `Falha ao testar Apps Script (HTTP ${res.status}).`
+          ok: true,
+          text: data.message || `Conexão confirmada! Aba "${data.sheetName || 'ativa'}" (${data.rowCount ?? 0} linhas).`
         };
       }
-      return {
-        ok: true,
-        text: data.message || `Conexão confirmada! Aba "${data.sheetName || 'ativa'}" (${data.rowCount ?? 0} linhas).`
-      };
-    } catch (err: any) {
-      return {
-        ok: false,
-        text: err?.message || 'Erro de rede ao testar a URL do Apps Script.'
-      };
+      if (data?.error) {
+        return { ok: false, text: data.error };
+      }
+    } catch {
+      // Static hosting (Vercel) has no /api/sheets/test-webapp route; use direct error below
     }
+    return {
+      ok: false,
+      text: direct.error || 'Falha ao testar a URL do Apps Script.'
+    };
   };
 
   const handleTestWebApp = async () => {

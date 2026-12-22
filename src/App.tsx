@@ -24,6 +24,10 @@ import { getRecordYear } from './utils/dateUtils';
 import { normalizeRecordsClubeAtleta, cleanClubeAndAtleta, propagateAthleteInfoToAllRecords } from './utils/athleteUtils';
 import {
   fetchSheetRecordsDirectly,
+  fetchSheetMatrixViaOAuth,
+  syncRecordsToSheetsViaOAuth,
+  fetchSheetMatrixViaWebApp,
+  syncRecordsToSheetsViaWebApp,
   parseSheetMatrixToRecords,
   mergeSheetRecordsWithAppRecords
 } from './utils/sheetsClient';
@@ -411,48 +415,83 @@ export default function App() {
       let serverWebAppWarning: string | undefined;
       let serverError: string | undefined;
 
-      // 1. Server API route (OAuth API v4 -> Apps Script WebApp ?action=read -> CSV -> GViz)
-      try {
-        const res = await fetch('/api/sheets/read', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            spreadsheetId: activeSettings.spreadsheetId,
-            spreadsheetUrl: activeSettings.spreadsheetUrl,
-            sheetName: activeSettings.sheetName,
-            webAppUrl: activeSettings.webAppUrl,
-            accessToken: activeToken
-          })
-        });
-        const data = await parseJsonSafely(res);
-        if (res.ok && data) {
+      // 1. Direct Browser OAuth API v4 (works on Vercel, AI Studio, and everywhere with zero backend needed)
+      if (activeToken && activeSettings.spreadsheetId) {
+        const directOAuth = await fetchSheetMatrixViaOAuth(
+          activeSettings.spreadsheetId,
+          activeSettings.sheetName,
+          activeToken
+        );
+        if (directOAuth.ok && Array.isArray(directOAuth.rows)) {
           serverResponded = true;
-          serverSource = data.source || '';
-          serverWebAppWarning = data.webAppWarning;
-          if (data.authRequired) serverAuthRequired = true;
-          if (data.success && Array.isArray(data.rows) && data.rows.length > 0) {
-            loadedRecords = parseSheetMatrixToRecords(data.rows);
-          } else if (data.success && Array.isArray(data.records) && data.records.length > 0) {
-            loadedRecords = data.records;
-          } else if (!data.success && (data.error || data.message)) {
-            serverError = data.error || data.message;
-          }
+          serverSource = 'oauth-direct';
+          loadedRecords = parseSheetMatrixToRecords(directOAuth.rows);
         } else {
-          serverError = data?.error || `Falha ao ler a planilha (HTTP ${res.status}).`;
+          if (directOAuth.authRequired) {
+            clearCachedAccessToken();
+            serverAuthRequired = true;
+          }
+          serverError = directOAuth.error;
         }
-      } catch (serverErr: any) {
-        serverError = serverErr?.message || 'Erro de conexão com o servidor ao ler a planilha.';
-        console.warn('Server sheets read endpoint failed:', serverErr);
       }
 
-      // 2. Fallback to direct browser GViz only if server endpoint itself was unreachable
-      if (!serverResponded && loadedRecords.length === 0 && activeSettings.spreadsheetId) {
+      // 2. Direct Browser Apps Script WebApp ?action=read (works on Vercel, iPhone, iPad, PC without popup!)
+      if (loadedRecords.length === 0 && activeSettings.webAppUrl) {
+        const webAppRes = await fetchSheetMatrixViaWebApp(
+          activeSettings.webAppUrl,
+          activeSettings.sheetName
+        );
+        if (webAppRes.ok && Array.isArray(webAppRes.rows)) {
+          serverResponded = true;
+          serverSource = 'webapp-direct';
+          loadedRecords = parseSheetMatrixToRecords(webAppRes.rows);
+        } else if (webAppRes.error) {
+          serverWebAppWarning = webAppRes.error;
+        }
+      }
+
+      // 3. Direct Browser Public GViz (read-only fallback when sheet is public)
+      if (loadedRecords.length === 0 && activeSettings.spreadsheetId) {
         try {
           loadedRecords = await fetchSheetRecordsDirectly(activeSettings.spreadsheetId);
+          serverResponded = true;
           serverSource = 'gviz';
           serverError = undefined;
         } catch (directErr) {
           if (!silent) console.warn('Direct Google Sheets fetch skipped:', directErr);
+        }
+      }
+
+      // 4. Optional Express server fallback (for AI Studio server proxy if direct browser CORS was blocked)
+      if (!serverResponded && loadedRecords.length === 0) {
+        try {
+          const res = await fetch('/api/sheets/read', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              spreadsheetId: activeSettings.spreadsheetId,
+              spreadsheetUrl: activeSettings.spreadsheetUrl,
+              sheetName: activeSettings.sheetName,
+              webAppUrl: activeSettings.webAppUrl,
+              accessToken: activeToken
+            })
+          });
+          const data = await parseJsonSafely(res);
+          if (res.ok && data) {
+            serverResponded = true;
+            serverSource = data.source || '';
+            serverWebAppWarning = data.webAppWarning || serverWebAppWarning;
+            if (data.authRequired) serverAuthRequired = true;
+            if (data.success && Array.isArray(data.rows) && data.rows.length > 0) {
+              loadedRecords = parseSheetMatrixToRecords(data.rows);
+            } else if (data.success && Array.isArray(data.records) && data.records.length > 0) {
+              loadedRecords = data.records;
+            } else if (!data.success && (data.error || data.message)) {
+              serverError = data.error || data.message;
+            }
+          }
+        } catch (serverErr: any) {
+          console.warn('Server sheets read endpoint unavailable (expected on static hosts like Vercel):', serverErr);
         }
       }
 
@@ -685,34 +724,85 @@ export default function App() {
     try {
       const activeSettings = settingsOverride || sheetSettingsRef.current;
       const recordsToSync = targetRecords || recordsRef.current;
-      let activeToken = activeSettings.accessToken || getCachedAccessToken();
+      const activeToken = activeSettings.accessToken || getCachedAccessToken();
+      let syncedOk = false;
+      let directErrMsg: string | undefined;
+      let directAuthRequired = false;
 
-      let res = await fetch('/api/sheets/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          spreadsheetId: activeSettings.spreadsheetId,
-          sheetName: activeSettings.sheetName,
-          webAppUrl: activeSettings.webAppUrl,
-          accessToken: activeToken,
-          records: recordsToSync
-        })
-      });
-
-      let data = await parseJsonSafely(res);
-      if (!data) {
-        throw new Error(`Servidor respondeu com erro inesperado (HTTP ${res.status}).`);
+      // 1. Direct Browser OAuth API v4 (works natively on Vercel, AI Studio, and everywhere!)
+      if (activeToken && activeSettings.spreadsheetId) {
+        const oauthRes = await syncRecordsToSheetsViaOAuth(
+          activeSettings.spreadsheetId,
+          activeSettings.sheetName,
+          recordsToSync,
+          activeToken
+        );
+        if (oauthRes.ok) {
+          syncedOk = true;
+        } else {
+          if (oauthRes.authRequired) {
+            clearCachedAccessToken();
+            directAuthRequired = true;
+          }
+          directErrMsg = oauthRes.error;
+        }
       }
 
-      if (res.status === 401 || data.authRequired) {
-        clearCachedAccessToken();
+      // 2. Direct Browser Apps Script WebApp (works natively on Vercel, iPhone, iPad, PC without popup!)
+      if (!syncedOk && activeSettings.webAppUrl) {
+        const webAppRes = await syncRecordsToSheetsViaWebApp(
+          activeSettings.webAppUrl,
+          activeSettings.sheetName,
+          recordsToSync
+        );
+        if (webAppRes.ok) {
+          syncedOk = true;
+          directErrMsg = undefined;
+          directAuthRequired = false;
+        } else {
+          directErrMsg = webAppRes.error || directErrMsg;
+        }
       }
 
-      if (!res.ok || !data.success) {
-        const errMsg = data.error || data.message || 'Falha ao gravar na planilha do Google Sheets.';
-        if (data.authRequired) {
+      // 3. Optional Express server fallback (if running inside AI Studio with backend proxy)
+      if (!syncedOk && !directAuthRequired && (activeToken || activeSettings.webAppUrl)) {
+        try {
+          const res = await fetch('/api/sheets/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              spreadsheetId: activeSettings.spreadsheetId,
+              sheetName: activeSettings.sheetName,
+              webAppUrl: activeSettings.webAppUrl,
+              accessToken: activeToken,
+              records: recordsToSync
+            })
+          });
+          const data = await parseJsonSafely(res);
+          if (res.ok && data?.success) {
+            syncedOk = true;
+            directErrMsg = undefined;
+          } else if (data?.authRequired) {
+            clearCachedAccessToken();
+            directAuthRequired = true;
+            directErrMsg = data.error || data.message || directErrMsg;
+          } else if (data?.error || data?.message) {
+            directErrMsg = data.error || data.message;
+          }
+        } catch {
+          // Expected on static hosting like Vercel where /api/sheets/sync does not exist
+        }
+      }
+
+      if (!syncedOk) {
+        if (!activeToken && !activeSettings.webAppUrl) {
+          directAuthRequired = true;
+          directErrMsg = 'Conecte sua conta Google ou configure a URL do Apps Script para gravar automaticamente na planilha.';
+        }
+        const errMsg = directErrMsg || 'Falha ao gravar na planilha do Google Sheets.';
+        if (directAuthRequired) {
           setNeedsSheetWriteAuth(true);
-          setSheetWriteError(data.error || null);
+          setSheetWriteError(errMsg);
           showToast(
             isUserInitiated
               ? errMsg
@@ -729,6 +819,7 @@ export default function App() {
 
       lastSheetWriteAtRef.current = Date.now();
       recentlyDeletedIdsRef.current.clear();
+      setPendingPasteIds([]);
       setNeedsSheetWriteAuth(false);
       setSheetWriteError(null);
       handleUpdateSheetSettings({

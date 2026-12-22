@@ -404,3 +404,400 @@ export async function fetchSheetRecordsDirectly(spreadsheetId: string): Promise<
 
   return parseSheetMatrixToRecords(matrix);
 }
+
+// ---------- Direct Browser 2-Way Google Sheets Sync (works on Vercel & AI Studio) ----------
+
+export const SHEETS_HEADERS_WITH_ID = [
+  'DATA',
+  'VALOR MMB',
+  'Clube',
+  'Atleta',
+  'Tipo de contrato',
+  'NF',
+  'Parcelas',
+  'Pagamento',
+  'PAGO OU NÃO',
+  'Data do contrato',
+  'OBS',
+  'ID_APP'
+];
+
+const formatIsoToBr = (d?: string): string => {
+  if (!d) return '';
+  if (d.includes('/')) return d;
+  const parts = d.slice(0, 10).split('-');
+  if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
+  return d;
+};
+
+const buildNfDisplay = (rec: CommissionRecord): string => {
+  if (rec.numeroNF && rec.numeroNF !== '-' && rec.numeroNF !== 'Não emitida') {
+    return rec.numeroNF;
+  }
+  if (rec.statusNF === 'Emitida') return 'NF Emitida';
+  if (rec.statusNF === 'Cancelada') return 'Cancelada';
+  if (rec.statusNF === 'Não autorizada') return 'Não autorizada';
+  return 'Não emitida';
+};
+
+/**
+ * Formats a CommissionRecord into the exact 12-column master Google Sheet row (A..L).
+ * Uses a real JS number for VALOR MMB (works in every spreadsheet locale and SUM formulas)
+ * and prefixes Parcelas with an apostrophe for USER_ENTERED so "1/3" never turns into a date.
+ */
+export function formatRecordForSheetsApi(rec: CommissionRecord, forceLiteralPrefix: boolean = false): (string | number)[] {
+  const clube = (rec.clube || rec.clienteNome || '-').trim();
+  const atleta = (rec.atleta || '-').trim();
+  const parcText = `${rec.parcelaAtual || 1}/${rec.totalParcelas || 1}`;
+  const valorNum = Math.round((Number(rec.valorComissao) || 0) * 100) / 100;
+  return [
+    formatIsoToBr(rec.dataVencimentoNF),
+    valorNum,
+    clube,
+    atleta,
+    rec.tipoContrato || rec.servicoDescricao || 'Intermediação',
+    buildNfDisplay(rec),
+    forceLiteralPrefix ? `'${parcText}` : parcText,
+    rec.dataPagamento ? formatIsoToBr(rec.dataPagamento) : (rec.statusPagamento === 'Pago' ? 'Pago' : 'Pendente'),
+    rec.pagoOuNao || (rec.statusPagamento === 'Pago' ? 'SIM (PAGO)' : 'NÃO'),
+    formatIsoToBr(rec.dataContrato || rec.criadoEm?.split('T')[0]),
+    (rec.observacoes || '').replace(/[\r\n\t]/g, ' '),
+    rec.id
+  ];
+}
+
+const escapeSheetRangeName = (sheetName: string): string => {
+  const escaped = sheetName.replace(/'/g, "''");
+  return `'${escaped}'`;
+};
+
+async function resolveSheetTitleViaOAuth(
+  spreadsheetId: string,
+  preferredName: string | undefined,
+  accessToken: string
+): Promise<{ title: string; authRequired?: boolean; error?: string }> {
+  const metaRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties.title`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    }
+  );
+
+  if (metaRes.status === 401) {
+    return {
+      title: preferredName || 'Página1',
+      authRequired: true,
+      error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.'
+    };
+  }
+  if (metaRes.status === 403) {
+    return {
+      title: preferredName || 'Página1',
+      authRequired: false,
+      error: 'Sua conta Google não tem permissão para acessar esta planilha. Verifique o compartilhamento.'
+    };
+  }
+  if (!metaRes.ok) {
+    const errText = await metaRes.text().catch(() => '');
+    return {
+      title: preferredName || 'Página1',
+      error: `Erro ao abrir metadados da planilha (HTTP ${metaRes.status})${errText ? `: ${errText.slice(0, 120)}` : ''}`
+    };
+  }
+
+  const metaJson = await metaRes.json();
+  const titles: string[] = (metaJson?.sheets || [])
+    .map((s: any) => s?.properties?.title)
+    .filter((t: any): t is string => typeof t === 'string' && t.length > 0);
+
+  if (titles.length === 0) {
+    return { title: preferredName || 'Página1' };
+  }
+
+  if (preferredName) {
+    const exact = titles.find((t) => t === preferredName);
+    if (exact) return { title: exact };
+    const caseInsensitive = titles.find((t) => t.toLowerCase() === preferredName.toLowerCase());
+    if (caseInsensitive) return { title: caseInsensitive };
+  }
+
+  return { title: titles[0] };
+}
+
+export async function fetchSheetMatrixViaOAuth(
+  spreadsheetId: string,
+  sheetName: string | undefined,
+  accessToken: string
+): Promise<{ ok: boolean; rows?: any[][]; sheetName?: string; authRequired?: boolean; error?: string }> {
+  try {
+    const resolved = await resolveSheetTitleViaOAuth(spreadsheetId, sheetName, accessToken);
+    if (resolved.error) {
+      return { ok: false, authRequired: resolved.authRequired, error: resolved.error };
+    }
+
+    const range = `${escapeSheetRangeName(resolved.title)}!A:L`;
+    const res = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}?valueRenderOption=FORMATTED_VALUE`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      }
+    );
+
+    if (res.status === 401) {
+      return {
+        ok: false,
+        authRequired: true,
+        error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.'
+      };
+    }
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => null);
+      return {
+        ok: false,
+        error: errJson?.error?.message || `Erro ao ler a planilha via Google API (HTTP ${res.status}).`
+      };
+    }
+
+    const data = await res.json();
+    return {
+      ok: true,
+      rows: Array.isArray(data?.values) ? data.values : [],
+      sheetName: resolved.title
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Erro de rede ao ler Google Sheets.' };
+  }
+}
+
+export async function syncRecordsToSheetsViaOAuth(
+  spreadsheetId: string,
+  sheetName: string | undefined,
+  records: CommissionRecord[],
+  accessToken: string
+): Promise<{ ok: boolean; sheetName?: string; updatedRows?: number; authRequired?: boolean; error?: string }> {
+  try {
+    if (!records.length) {
+      return {
+        ok: false,
+        error: 'Lista vazia — planilha mantida intacta por segurança.'
+      };
+    }
+
+    const resolved = await resolveSheetTitleViaOAuth(spreadsheetId, sheetName, accessToken);
+    if (resolved.error) {
+      return { ok: false, authRequired: resolved.authRequired, error: resolved.error };
+    }
+
+    const tabPrefix = escapeSheetRangeName(resolved.title);
+
+    // 1. Preserve user's existing header row (A1:L1); only fill L1 = "ID_APP" if blank
+    const headerRange = `${tabPrefix}!A1:L1`;
+    const headRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(headerRange)}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (headRes.status === 401) {
+      return {
+        ok: false,
+        authRequired: true,
+        error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.'
+      };
+    }
+    const headJson = headRes.ok ? await headRes.json().catch(() => null) : null;
+    const existingHeaders: any[] = headJson?.values?.[0] || [];
+
+    if (existingHeaders.length === 0) {
+      await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(headerRange)}?valueInputOption=USER_ENTERED`,
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ values: [SHEETS_HEADERS_WITH_ID] })
+        }
+      );
+    } else if (!String(existingHeaders[11] || '').trim()) {
+      const colLRange = `${tabPrefix}!L1`;
+      await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(colLRange)}?valueInputOption=USER_ENTERED`,
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ values: [['ID_APP']] })
+        }
+      );
+    }
+
+    // 2. Clear only data rows (A2:L) while keeping Row 1 headers untouched
+    const clearRange = `${tabPrefix}!A2:L`;
+    const clearRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(clearRange)}:clear`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({})
+      }
+    );
+    if (clearRes.status === 401) {
+      return {
+        ok: false,
+        authRequired: true,
+        error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.'
+      };
+    }
+
+    // 3. Write all records starting at A2
+    const rows = records.map((r) => formatRecordForSheetsApi(r, true));
+    const writeRange = `${tabPrefix}!A2`;
+    const writeRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(writeRange)}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ values: rows })
+      }
+    );
+
+    if (writeRes.status === 401) {
+      return {
+        ok: false,
+        authRequired: true,
+        error: 'Sua sessão Google expirou. Clique em "Entrar com Google" novamente.'
+      };
+    }
+    if (!writeRes.ok) {
+      const errJson = await writeRes.json().catch(() => null);
+      return {
+        ok: false,
+        error: errJson?.error?.message || `Erro ao gravar na planilha via Google API (HTTP ${writeRes.status}).`
+      };
+    }
+
+    return {
+      ok: true,
+      sheetName: resolved.title,
+      updatedRows: rows.length
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: err?.message || 'Erro de rede ao gravar no Google Sheets.'
+    };
+  }
+}
+
+export async function fetchSheetMatrixViaWebApp(
+  webAppUrl: string,
+  sheetName?: string
+): Promise<{ ok: boolean; rows?: any[][]; sheetName?: string; error?: string }> {
+  try {
+    const trimmed = webAppUrl.trim();
+    const sep = trimmed.includes('?') ? '&' : '?';
+    const url = `${trimmed}${sep}action=read${sheetName ? `&sheetName=${encodeURIComponent(sheetName)}` : ''}`;
+    const res = await fetch(url, { redirect: 'follow' });
+    const text = await res.text();
+    if (!res.ok) {
+      return { ok: false, error: `Apps Script retornou HTTP ${res.status}.` };
+    }
+    if (text.trim().startsWith('<')) {
+      return {
+        ok: false,
+        error: 'A URL do Apps Script pediu login Google. Reimplante como "Quem pode acessar: Qualquer pessoa".'
+      };
+    }
+    const parsed = JSON.parse(text);
+    if (parsed.status === 'error') {
+      return { ok: false, error: parsed.message || 'Erro retornado pelo Apps Script.' };
+    }
+    return {
+      ok: true,
+      rows: Array.isArray(parsed.rows) ? parsed.rows : [],
+      sheetName: parsed.sheetName
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Falha ao ler via Apps Script.' };
+  }
+}
+
+export async function syncRecordsToSheetsViaWebApp(
+  webAppUrl: string,
+  sheetName: string | undefined,
+  records: CommissionRecord[]
+): Promise<{ ok: boolean; updatedRows?: number; sheetName?: string; error?: string }> {
+  try {
+    if (!records.length) {
+      return { ok: false, error: 'Lista vazia — planilha mantida intacta por segurança.' };
+    }
+    const rows = records.map((r) => formatRecordForSheetsApi(r, false));
+    const res = await fetch(webAppUrl.trim(), {
+      method: 'POST',
+      redirect: 'follow',
+      // text/plain prevents CORS preflight errors while Apps Script parses JSON cleanly
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        sheetName: sheetName || 'Página1',
+        headers: SHEETS_HEADERS_WITH_ID,
+        rows
+      })
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      return { ok: false, error: `Apps Script retornou HTTP ${res.status}.` };
+    }
+    if (text.trim().startsWith('<')) {
+      return {
+        ok: false,
+        error: 'A URL do Apps Script pediu login Google. Reimplante como "Quem pode acessar: Qualquer pessoa".'
+      };
+    }
+    const parsed = JSON.parse(text);
+    if (parsed.status === 'error') {
+      return { ok: false, error: parsed.message || 'Erro retornado pelo Apps Script.' };
+    }
+    return {
+      ok: true,
+      updatedRows: parsed.count ?? rows.length,
+      sheetName: parsed.sheetName
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Falha ao gravar via Apps Script.' };
+  }
+}
+
+export async function testWebAppDirectly(
+  webAppUrl: string
+): Promise<{ ok: boolean; sheetName?: string; rowCount?: number; message?: string; error?: string }> {
+  const trimmed = webAppUrl.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Cole a URL completa do Apps Script (terminada em /exec).' };
+  }
+  if (!trimmed.includes('script.google.com/macros/')) {
+    return { ok: false, error: 'Esta não parece ser uma URL válida do Google Apps Script (script.google.com/macros/s/.../exec).' };
+  }
+  if (!trimmed.includes('/exec')) {
+    return { ok: false, error: 'Use a URL da implantação final (terminada em /exec), e não o link de teste (/dev) ou do editor.' };
+  }
+  const result = await fetchSheetMatrixViaWebApp(trimmed);
+  if (!result.ok) {
+    return { ok: false, error: result.error };
+  }
+  const rowCount = Math.max(0, (result.rows?.length || 1) - 1);
+  return {
+    ok: true,
+    sheetName: result.sheetName,
+    rowCount,
+    message: `Conexão confirmada! Aba "${result.sheetName || 'ativa'}" (${rowCount} linhas).`
+  };
+}
+
