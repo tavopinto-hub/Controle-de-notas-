@@ -12,7 +12,7 @@ import {
   Users
 } from 'lucide-react';
 import { CommissionRecord, GoogleSheetSettings } from '../types';
-import { googleSignIn } from '../lib/googleAuth';
+import { googleSignIn, getAuthEnvironmentInfo } from '../lib/googleAuth';
 import {
   copyDataToClipboardForSheets,
   copyRowsOnlyToClipboardForSheets,
@@ -609,6 +609,30 @@ export const SyncView: React.FC<SyncViewProps> = ({
               <span>{isAuthorizing ? 'Conectando...' : 'Entrar com Google'}</span>
             </button>
           </div>
+          {(() => {
+            const env = getAuthEnvironmentInfo();
+            if (!env.isInIframe && !(env.isIOS && env.isStandalone)) return null;
+            return (
+              <p className="text-[11px] text-zinc-500 leading-relaxed -mt-2">
+                {env.isInIframe ? (
+                  <>
+                    O login Google por pop-up costuma falhar dentro de janelas embutidas.{' '}
+                    <a
+                      href={typeof window !== 'undefined' ? window.location.href : '#'}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="font-medium text-zinc-800 underline underline-offset-2"
+                    >
+                      Abrir em nova aba
+                    </a>{' '}
+                    ou configure a URL do Apps Script acima (funciona automaticamente em todos os aparelhos).
+                  </>
+                ) : (
+                  'No app instalado na Tela de Início do iPhone/iPad, o login Google por pop-up é bloqueado. Use a URL do Apps Script acima.'
+                )}
+              </p>
+            );
+          })()}
 
           <div className="pt-2 flex justify-end">
             <button

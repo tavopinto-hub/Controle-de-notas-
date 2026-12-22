@@ -649,40 +649,6 @@ export default function App() {
         clearCachedAccessToken();
       }
 
-      // If auth is required and user explicitly clicked sync, trigger 1-click Google popup login
-      if (data.authRequired && isUserInitiated && !activeSettings.webAppUrl) {
-        try {
-          const { accessToken } = await googleSignIn();
-          activeToken = accessToken;
-          const updatedSettings: GoogleSheetSettings = {
-            ...activeSettings,
-            accessToken,
-            isConnected: true
-          };
-          handleUpdateSheetSettings(updatedSettings);
-
-          res = await fetch('/api/sheets/sync', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              spreadsheetId: updatedSettings.spreadsheetId,
-              sheetName: updatedSettings.sheetName,
-              webAppUrl: updatedSettings.webAppUrl,
-              accessToken: updatedSettings.accessToken,
-              records: recordsToSync
-            })
-          });
-          data = (await parseJsonSafely(res)) || { success: false, error: `HTTP ${res.status}` };
-        } catch (authErr: any) {
-          console.warn('User cancelled or failed Google Sign in:', authErr);
-          const msg = authErr?.message || 'Autorização Google cancelada.';
-          setSheetWriteError(msg);
-          setNeedsSheetWriteAuth(true);
-          showToast(msg, 'info');
-          return false;
-        }
-      }
-
       if (!res.ok || !data.success) {
         const errMsg = data.error || data.message || 'Falha ao gravar na planilha do Google Sheets.';
         if (data.authRequired) {
@@ -736,6 +702,31 @@ export default function App() {
       handleSyncToSheets(recordsRef.current).catch(() => {});
     };
   }, [handleSyncToSheets]);
+
+  // Trigger Google Sign-In synchronously inside the click gesture (before any await fetch)
+  // to prevent browsers/Safari/iframes from blocking the popup or invalidating the request.
+  const handleConnectGoogleAndSync = useCallback(async () => {
+    const activeSettings = sheetSettingsRef.current;
+    if (activeSettings.webAppUrl || activeSettings.accessToken || getCachedAccessToken()) {
+      await handleSyncToSheets(undefined, true);
+      return;
+    }
+    try {
+      const { accessToken } = await googleSignIn();
+      const updatedSettings: GoogleSheetSettings = {
+        ...activeSettings,
+        accessToken,
+        isConnected: true
+      };
+      handleUpdateSheetSettings(updatedSettings);
+      await handleSyncToSheets(undefined, true, updatedSettings);
+    } catch (authErr: any) {
+      const msg = authErr?.message || 'Autorização Google não concluída.';
+      setSheetWriteError(msg);
+      setNeedsSheetWriteAuth(true);
+      showToast(msg, 'error');
+    }
+  }, [handleSyncToSheets, handleUpdateSheetSettings, showToast]);
 
   // Manual Cloud Sync button in Header
   const handleForceCloudSync = useCallback(async () => {
@@ -1255,7 +1246,7 @@ export default function App() {
             <div className="flex items-center gap-2 flex-shrink-0">
               <button
                 type="button"
-                onClick={() => handleSyncToSheets(undefined, true)}
+                onClick={handleConnectGoogleAndSync}
                 className="px-3.5 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-lg text-xs font-medium transition cursor-pointer whitespace-nowrap"
               >
                 {sheetWriteError && !needsSheetWriteAuth ? 'Tentar enviar agora' : 'Conectar e enviar'}

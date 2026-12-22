@@ -11,7 +11,7 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { CommissionRecord, GoogleSheetSettings } from '../types';
-import { googleSignIn } from '../lib/googleAuth';
+import { googleSignIn, getAuthEnvironmentInfo } from '../lib/googleAuth';
 import {
   copyDataToClipboardForSheets,
   copyRowsOnlyToClipboardForSheets,
@@ -385,7 +385,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
                 <span>{isAuthorizing ? 'Conectando...' : 'Entrar com Google'}</span>
               </button>
             </div>
-            <div className="text-xs">
+            <div className="text-xs space-y-2">
               {sheetSettings.accessToken ? (
                 <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
                   <CheckCircle2 className="w-3.5 h-3.5" />
@@ -402,6 +402,30 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
                   Conecte sua conta Google ou configure o Apps Script
                 </span>
               )}
+              {(() => {
+                const env = getAuthEnvironmentInfo();
+                if (!env.isInIframe && !(env.isIOS && env.isStandalone)) return null;
+                return (
+                  <p className="text-[11px] text-zinc-600 leading-relaxed pt-1 border-t border-zinc-200/70">
+                    {env.isInIframe ? (
+                      <>
+                        O login Google por pop-up costuma ser recusado dentro desta janela embutida.{' '}
+                        <a
+                          href={typeof window !== 'undefined' ? window.location.href : '#'}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="font-medium text-zinc-900 underline underline-offset-2"
+                        >
+                          Abrir app em nova aba
+                        </a>{' '}
+                        ou use o Apps Script abaixo (recomendado).
+                      </>
+                    ) : (
+                      'No app instalado na Tela de Início do iPhone/iPad, o Safari bloqueia pop-ups do Google. Use o link do Apps Script abaixo para sincronizar automaticamente.'
+                    )}
+                  </p>
+                );
+              })()}
             </div>
           </div>
 
