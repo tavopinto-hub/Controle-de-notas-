@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { CommissionRecord, GoogleSheetSettings } from '../types';
 import { googleSignIn, getAuthEnvironmentInfo } from '../lib/googleAuth';
-import { testWebAppDirectly } from '../utils/sheetsClient';
+import { testWebAppDirectly, filterRecordsInsertedSince } from '../utils/sheetsClient';
 import {
   copyDataToClipboardForSheets,
   copyRowsOnlyToClipboardForSheets,
@@ -48,6 +48,7 @@ interface GoogleSheetsModalProps {
   onSaveSettings: (settings: GoogleSheetSettings) => void;
   onSyncToSheets: (recordsToSync?: CommissionRecord[], isUserInitiated?: boolean, settingsOverride?: GoogleSheetSettings) => Promise<SyncSheetsResult>;
   onImportFromSheets: (options?: { silent?: boolean; settingsOverride?: GoogleSheetSettings }) => Promise<ImportSheetsResult>;
+  onSendInsertedSince?: (sinceIsoDate: string) => Promise<SyncSheetsResult>;
   isSyncing: boolean;
   sheetWriteError?: string | null;
 }
@@ -60,6 +61,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
   onSaveSettings,
   onSyncToSheets,
   onImportFromSheets,
+  onSendInsertedSince,
   isSyncing,
   sheetWriteError,
 }) => {
@@ -71,6 +73,9 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
   const [isAuthorizing, setIsAuthorizing] = useState(false);
   const [isTestingWebApp, setIsTestingWebApp] = useState(false);
   const [showOverwriteConfirm, setShowOverwriteConfirm] = useState(false);
+  const [insertedSinceDate, setInsertedSinceDate] = useState(() => new Date().toISOString().split('T')[0]);
+
+  const insertedSinceMatches = filterRecordsInsertedSince(records, insertedSinceDate);
 
   useEffect(() => {
     setSheetUrl(sheetSettings.spreadsheetUrl);
@@ -351,6 +356,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
     { col: 'J', name: 'Data do contrato', example: '10/08/2026' },
     { col: 'K', name: 'OBS', example: 'Observações' },
     { col: 'L', name: 'ID_APP', example: 'Identificador único' },
+    { col: 'M', name: 'DATA_INSERCAO', example: '22/12/2026 (Data de entrada no app)' },
   ];
 
   const inputClass =
@@ -458,12 +464,12 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
                   navigator.clipboard.writeText(APPS_SCRIPT_TWO_WAY_CODE);
                   setStatusMsg({
                     type: 'success',
-                    text: 'Código v3.0 (incremental, sem duplicidade) copiado! Cole em Extensões > Apps Script na planilha e clique em Implantar > Nova implantação.'
+                    text: 'Código v3.1 (incremental + coluna DATA_INSERCAO) copiado! Cole em Extensões > Apps Script na planilha e clique em Implantar > Nova implantação.'
                   });
                 }}
                 className="text-xs font-medium text-zinc-600 hover:text-zinc-900 underline underline-offset-2 cursor-pointer"
               >
-                Copiar código Apps Script v3.0
+                Copiar código Apps Script v3.1
               </button>
             </div>
 
@@ -486,7 +492,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
             </div>
 
             <ol className="text-[11px] text-zinc-500 list-decimal list-inside space-y-0.5 leading-relaxed">
-              <li>Na planilha, abra <strong className="text-zinc-700 font-medium">Extensões &gt; Apps Script</strong> e cole o código v3.0 copiado.</li>
+              <li>Na planilha, abra <strong className="text-zinc-700 font-medium">Extensões &gt; Apps Script</strong> e cole o código v3.1 copiado.</li>
               <li>Clique em <strong className="text-zinc-700 font-medium">Implantar &gt; Nova implantação &gt; App da Web</strong> (obrigatório ao atualizar de versão antiga).</li>
               <li>Executar como: <strong className="text-zinc-700 font-medium">Eu</strong> · Acesso: <strong className="text-zinc-700 font-medium">Qualquer pessoa</strong>.</li>
               <li>Cole a URL gerada acima e salve.</li>
@@ -572,6 +578,44 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
                   className="px-3.5 h-8 bg-zinc-900 text-white rounded-lg text-xs font-medium hover:bg-zinc-800 cursor-pointer"
                 >
                   Confrontar e enviar
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Send only records inserted from chosen date */}
+          {onSendInsertedSince && (
+            <div className="p-3.5 bg-zinc-50 border border-zinc-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="text-xs">
+                <p className="font-medium text-zinc-900">Enviar somente inseridas a partir de:</p>
+                <p className="text-[11px] text-zinc-500 mt-0.5">
+                  <span className="font-mono tabular-nums text-zinc-700">{insertedSinceMatches.length}</span>{' '}
+                  {insertedSinceMatches.length === 1 ? 'registro encontrado' : 'registros encontrados'} pela coluna DATA_INSERCAO (M).
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <input
+                  type="date"
+                  value={insertedSinceDate}
+                  onChange={(e) => setInsertedSinceDate(e.target.value)}
+                  className="h-8 px-2 bg-white border border-zinc-200 rounded-lg font-mono text-xs text-zinc-800 focus:outline-none focus:border-zinc-400"
+                />
+                <button
+                  type="button"
+                  disabled={isSyncing || insertedSinceMatches.length === 0}
+                  onClick={async () => {
+                    setStatusMsg(null);
+                    const res = await onSendInsertedSince(insertedSinceDate);
+                    setStatusMsg({
+                      type: res.ok ? 'success' : 'error',
+                      text: res.ok
+                        ? (res.message || `${insertedSinceMatches.length} linha(s) enviada(s) por data de inserção.`)
+                        : (res.error || 'Não foi possível enviar as linhas selecionadas.')
+                    });
+                  }}
+                  className="h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                >
+                  Enviar ({insertedSinceMatches.length})
                 </button>
               </div>
             </div>

@@ -8,7 +8,8 @@ import {
   copyDataToClipboardForSheets,
   downloadGoogleSheetsXlsx,
   downloadGoogleSheetsCsv,
-  formatCurrencyBr
+  formatCurrencyBr,
+  formatDateBr
 } from '../lib/exportUtils';
 
 interface PendingPastePanelProps {
@@ -217,6 +218,7 @@ export const PendingPastePanel: React.FC<PendingPastePanelProps> = ({
                 ))}
                 <th className="py-2 px-3 whitespace-nowrap">Pagamento</th>
                 <th className="py-2 px-3 whitespace-nowrap">Status</th>
+                <th className="py-2 px-3 whitespace-nowrap">Inserido em</th>
                 <th className="py-2 px-3 w-10 text-center" aria-label="Remover" />
               </tr>
             </thead>
@@ -234,6 +236,9 @@ export const PendingPastePanel: React.FC<PendingPastePanelProps> = ({
                     <td className="py-2 px-3 font-mono tabular-nums text-zinc-600 whitespace-nowrap">{row[6]}</td>
                     <td className="py-2 px-3 text-zinc-600 whitespace-nowrap">{row[7]}</td>
                     <td className="py-2 px-3 text-zinc-600 whitespace-nowrap">{row[8]}</td>
+                    <td className="py-2 px-3 font-mono tabular-nums text-zinc-500 whitespace-nowrap">
+                      {rec.criadoEm ? formatDateBr(rec.criadoEm.slice(0, 10)) : '—'}
+                    </td>
                     <td className="py-2 px-2 text-center">
                       <button
                         type="button"

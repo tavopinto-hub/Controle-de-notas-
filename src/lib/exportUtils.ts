@@ -197,12 +197,12 @@ export const APPS_SCRIPT_TWO_WAY_CODE = `function doGet(e) {
 
     if (e && e.parameter && e.parameter.action === "read") {
       var lastRow = sheet.getLastRow();
-      var lastCol = Math.max(sheet.getLastColumn(), 12);
+      var lastCol = Math.max(sheet.getLastColumn(), 13);
       var values = lastRow > 0 ? sheet.getRange(1, 1, lastRow, lastCol).getDisplayValues() : [];
       return ContentService.createTextOutput(JSON.stringify({
         status: "success",
         action: "read",
-        version: "3.0",
+        version: "3.1",
         sheetName: sheet.getName(),
         rowCount: Math.max(0, lastRow - 1),
         rows: values
@@ -211,8 +211,8 @@ export const APPS_SCRIPT_TWO_WAY_CODE = `function doGet(e) {
 
     return ContentService.createTextOutput(JSON.stringify({
       status: "success",
-      version: "3.0",
-      message: "Integração MMB Sports 2-Vias Incremental Ativa!",
+      version: "3.1",
+      message: "Integração MMB Sports 2-Vias Incremental Ativa (com DATA_INSERCAO)!",
       sheetName: sheet.getName()
     })).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
@@ -288,14 +288,15 @@ function doPost(e) {
     var data = JSON.parse(e.postData.contents);
     var sheet = (data.sheetName && ss.getSheetByName(data.sheetName)) ? ss.getSheetByName(data.sheetName) : ss.getSheets()[0];
 
-    var headers = data.headers || ["DATA","VALOR MMB","Clube","Atleta","Tipo de contrato","NF","Parcelas","Pagamento","PAGO OU NÃO","Data do contrato","OBS","ID_APP"];
-    var numCols = headers.length;
+    var headers = data.headers || ["DATA","VALOR MMB","Clube","Atleta","Tipo de contrato","NF","Parcelas","Pagamento","PAGO OU NÃO","Data do contrato","OBS","ID_APP","DATA_INSERCAO"];
+    var numCols = Math.max(headers.length, 13);
 
-    // Ensure header row without touching existing titles
+    // Ensure header row without touching existing titles A1:K1
     if (sheet.getLastRow() === 0) {
-      sheet.getRange(1, 1, 1, numCols).setValues([headers]);
-    } else if (!sheet.getRange(1, 12).getValue()) {
-      sheet.getRange(1, 12).setValue("ID_APP");
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    } else {
+      if (!sheet.getRange(1, 12).getValue()) sheet.getRange(1, 12).setValue("ID_APP");
+      if (!sheet.getRange(1, 13).getValue()) sheet.getRange(1, 13).setValue("DATA_INSERCAO");
     }
 
     var normalizeRow = function(r) {
@@ -370,7 +371,7 @@ function doPost(e) {
     // INCREMENTAL UPSERT (default): NEVER wipes the sheet!
     var curLastRow = sheet.getLastRow();
     var existing = curLastRow > 1
-      ? sheet.getRange(2, 1, curLastRow - 1, Math.max(sheet.getLastColumn(), 12)).getDisplayValues()
+      ? sheet.getRange(2, 1, curLastRow - 1, Math.max(sheet.getLastColumn(), 13)).getDisplayValues()
       : [];
 
     var usedRows = {};
@@ -432,10 +433,14 @@ function doPost(e) {
           if (!String(ex[11] || "").trim() && incId) {
             sheet.getRange(matchIdx + 2, 12).setValue(incId);
           }
+          if (!String(ex[12] || "").trim() && String(incoming[12] || "").trim()) {
+            sheet.getRange(matchIdx + 2, 13).setValue(incoming[12]);
+          }
           skipped++;
         } else {
           if (exVal > 0 && incVal === 0) incoming[1] = ex[1];
           if (isColILink) incoming[8] = ex[8];
+          if (String(ex[12] || "").trim()) incoming[12] = ex[12];
           var updRange = sheet.getRange(matchIdx + 2, 1, 1, numCols);
           sheet.getRange(matchIdx + 2, 7).setNumberFormat("@");
           updRange.setValues([incoming]);

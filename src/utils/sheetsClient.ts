@@ -87,11 +87,35 @@ export function cleanTextKey(str?: string): string {
 }
 
 /**
- * Parses a 2D array of Google Sheet rows (columns A..L) into CommissionRecord objects.
+ * Extracts local/ISO YYYY-MM-DD insertion date from a record's criadoEm field.
+ * Returns '' for legacy rows imported without an insertion date so they are never mistaken for new rows.
+ */
+export function getInsertionDateIso(rec: Pick<CommissionRecord, 'criadoEm'>): string {
+  const raw = (rec.criadoEm || '').trim();
+  if (!raw) return '';
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+  if (raw.includes('/')) return parsePtBrDate(raw);
+  return '';
+}
+
+/**
+ * Returns ONLY records inserted on or after the specified YYYY-MM-DD date.
+ */
+export function filterRecordsInsertedSince(records: CommissionRecord[], sinceIsoDate: string): CommissionRecord[] {
+  const target = (sinceIsoDate || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(target)) return [];
+  return records.filter((rec) => {
+    const inserted = getInsertionDateIso(rec);
+    return Boolean(inserted && inserted >= target);
+  });
+}
+
+/**
+ * Parses a 2D array of Google Sheet rows (columns A..M) into CommissionRecord objects.
  * Schema:
  * 0(A): DATA | 1(B): VALOR MMB | 2(C): Clube | 3(D): Atleta | 4(E): Tipo de contrato
  * 5(F): NF | 6(G): Parcelas | 7(H): Pagamento | 8(I): PAGO OU NÃO | 9(J): Data do contrato
- * 10(K): OBS | 11(L): ID_APP (optional)
+ * 10(K): OBS | 11(L): ID_APP (optional) | 12(M): DATA_INSERCAO (optional)
  */
 export function parseSheetMatrixToRecords(rows: any[][]): CommissionRecord[] {
   if (!Array.isArray(rows) || rows.length === 0) return [];
@@ -122,6 +146,7 @@ export function parseSheetMatrixToRecords(rows: any[][]): CommissionRecord[] {
     const dataContrato = parsePtBrDate(String(row[9] ?? ''));
     const obs = String(row[10] ?? '').trim();
     const rowId = String(row[11] ?? '').trim();
+    const dataInsercao = parsePtBrDate(String(row[12] ?? ''));
 
     if (!clube && !atleta && !valor && !dataVenc) continue;
 
@@ -198,7 +223,7 @@ export function parseSheetMatrixToRecords(rows: any[][]): CommissionRecord[] {
       pagoOuNao: isPaid ? 'SIM (PAGO)' : 'NÃO',
       dataPagamento: isPaid ? (parsePtBrDate(pagamentoInfo) || dataVenc) : '',
       observacoes: obs || '',
-      criadoEm: new Date().toISOString(),
+      criadoEm: dataInsercao || '',
       parcelaAtual,
       totalParcelas
     });
@@ -338,6 +363,9 @@ export function mergeSheetRecordsWithAppRecords(
         existing.tipoContrato = sRec.tipoContrato || existing.tipoContrato;
         existing.dataContrato = sRec.dataContrato || existing.dataContrato;
         existing.observacoes = sRec.observacoes || existing.observacoes;
+        if (!existing.criadoEm && sRec.criadoEm) {
+          existing.criadoEm = sRec.criadoEm;
+        }
         existing.parcelaAtual = sRec.parcelaAtual || existing.parcelaAtual;
         existing.totalParcelas = sRec.totalParcelas || existing.totalParcelas;
         updatedCount++;
@@ -392,7 +420,7 @@ export async function fetchSheetRecordsDirectly(spreadsheetId: string): Promise<
   const rows = json.table?.rows || [];
   const matrix: any[][] = rows.map((r: any) => {
     const rowArr: any[] = [];
-    for (let col = 0; col < 12; col++) {
+    for (let col = 0; col < 13; col++) {
       if (!r.c || !r.c[col]) {
         rowArr.push('');
       } else {
@@ -419,7 +447,8 @@ export const SHEETS_HEADERS_WITH_ID = [
   'PAGO OU NÃO',
   'Data do contrato',
   'OBS',
-  'ID_APP'
+  'ID_APP',
+  'DATA_INSERCAO'
 ];
 
 const formatIsoToBr = (d?: string): string => {
@@ -441,15 +470,17 @@ const buildNfDisplay = (rec: CommissionRecord): string => {
 };
 
 /**
- * Formats a CommissionRecord into the exact 12-column master Google Sheet row (A..L).
- * Uses a real JS number for VALOR MMB (works in every spreadsheet locale and SUM formulas)
- * and prefixes Parcelas with an apostrophe for USER_ENTERED so "1/3" never turns into a date.
+ * Formats a CommissionRecord into the exact 13-column master Google Sheet row (A..M).
+ * Uses a real JS number for VALOR MMB (works in every spreadsheet locale and SUM formulas),
+ * prefixes Parcelas with an apostrophe for USER_ENTERED so "1/3" never turns into a date,
+ * and stores DATA_INSERCAO in column M.
  */
 export function formatRecordForSheetsApi(rec: CommissionRecord, forceLiteralPrefix: boolean = false): (string | number)[] {
   const clube = (rec.clube || rec.clienteNome || '-').trim();
   const atleta = (rec.atleta || '-').trim();
   const parcText = `${rec.parcelaAtual || 1}/${rec.totalParcelas || 1}`;
   const valorNum = Math.round((Number(rec.valorComissao) || 0) * 100) / 100;
+  const insertedIso = getInsertionDateIso(rec);
   return [
     formatIsoToBr(rec.dataVencimentoNF),
     valorNum,
@@ -460,9 +491,10 @@ export function formatRecordForSheetsApi(rec: CommissionRecord, forceLiteralPref
     forceLiteralPrefix ? `'${parcText}` : parcText,
     rec.dataPagamento ? formatIsoToBr(rec.dataPagamento) : (rec.statusPagamento === 'Pago' ? 'Pago' : 'Pendente'),
     rec.pagoOuNao || (rec.statusPagamento === 'Pago' ? 'SIM (PAGO)' : 'NÃO'),
-    formatIsoToBr(rec.dataContrato || rec.criadoEm?.split('T')[0]),
+    formatIsoToBr(rec.dataContrato || insertedIso),
     (rec.observacoes || '').replace(/[\r\n\t]/g, ' '),
-    rec.id
+    rec.id,
+    insertedIso ? formatIsoToBr(insertedIso) : ''
   ];
 }
 
@@ -526,6 +558,7 @@ const extractRowMeta = (rawRow: any[], rowIndex1Based: number) => {
   const dataContrato = parsePtBrDate(String(rawRow[9] ?? ''));
   const obs = String(rawRow[10] ?? '').trim();
   const id = String(rawRow[11] ?? '').trim();
+  const dataInsercao = parsePtBrDate(String(rawRow[12] ?? ''));
 
   const fps = buildRowFingerprints({ dataVencimento: dataVenc, valorCents, clube, atleta, parcela, tipo, id });
 
@@ -543,6 +576,7 @@ const extractRowMeta = (rawRow: any[], rowIndex1Based: number) => {
     dataContrato,
     obs,
     id,
+    dataInsercao,
     ...fps
   };
 };
@@ -559,7 +593,8 @@ const extractRecordMeta = (rec: CommissionRecord) => {
     ? formatIsoToBr(rec.dataPagamento)
     : (rec.statusPagamento === 'Pago' ? 'Pago' : 'Pendente');
   const pagoOuNao = (rec.pagoOuNao || (rec.statusPagamento === 'Pago' ? 'SIM (PAGO)' : 'NÃO')).trim();
-  const dataContrato = (rec.dataContrato || rec.criadoEm?.split('T')[0] || '').slice(0, 10);
+  const dataInsercao = getInsertionDateIso(rec);
+  const dataContrato = (rec.dataContrato || dataInsercao || '').slice(0, 10);
   const obs = (rec.observacoes || '').replace(/[\r\n\t]/g, ' ').trim();
   const id = rec.id;
 
@@ -578,6 +613,7 @@ const extractRecordMeta = (rec: CommissionRecord) => {
     dataContrato,
     obs,
     id,
+    dataInsercao,
     ...fps
   };
 };
@@ -682,7 +718,7 @@ export async function fetchSheetMatrixViaOAuth(
     if (resolved.error) {
       return { ok: false, authRequired: resolved.authRequired, error: resolved.error };
     }
-    const range = `${escapeSheetRangeName(resolved.title)}!A:L`;
+    const range = `${escapeSheetRangeName(resolved.title)}!A:M`;
     const res = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}?valueRenderOption=FORMATTED_VALUE`,
       { headers: { Authorization: `Bearer ${accessToken}` } }
@@ -705,7 +741,7 @@ export async function fetchSheetMatrixViaOAuth(
 /**
  * TRUE INCREMENTAL 2-WAY UPSERT (OAuth API v4):
  * - NEVER clears or overwrites the whole spreadsheet!
- * - Reads live rows (A:L), matches each target record against existing rows
+ * - Reads live rows (A:M), matches each target record against existing rows
  *   (ID_APP -> strict fingerprint -> loose fingerprint -> unique natural key).
  * - Existing matching row with changes  -> updates ONLY that single row in place.
  * - Existing matching row with NO change -> SKIPS (0 writes, 0 duplicates).
@@ -731,8 +767,8 @@ export async function upsertRecordsToSheetsViaOAuth(
 
     const tabPrefix = escapeSheetRangeName(resolved.title);
 
-    // 1. Read current live sheet (A:L)
-    const readRange = `${tabPrefix}!A:L`;
+    // 1. Read current live sheet (A:M)
+    const readRange = `${tabPrefix}!A:M`;
     const readRes = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(readRange)}?valueRenderOption=FORMATTED_VALUE`,
       { headers: { Authorization: `Bearer ${accessToken}` } }
@@ -748,11 +784,11 @@ export async function upsertRecordsToSheetsViaOAuth(
     const readData = await readRes.json();
     const rawMatrix: any[][] = Array.isArray(readData?.values) ? readData.values : [];
 
-    // 2. Preserve Row 1 header; create if empty, fill L1="ID_APP" if blank
+    // 2. Preserve Row 1 header; create if empty, fill L1="ID_APP" and M1="DATA_INSERCAO" only if blank
     let startDataRowIdx = 0; // 0-based index into rawMatrix
     if (rawMatrix.length === 0) {
       await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${tabPrefix}!A1:L1`)}?valueInputOption=USER_ENTERED`,
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${tabPrefix}!A1:M1`)}?valueInputOption=USER_ENTERED`,
         {
           method: 'PUT',
           headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
@@ -765,13 +801,20 @@ export async function upsertRecordsToSheetsViaOAuth(
       const headerStr = headerRow.map((c) => String(c || '').toUpperCase()).join(' ');
       if (headerStr.includes('VALOR MMB') || headerStr.includes('CLUBE') || headerStr.includes('ATLETA') || headerStr.includes('DATA')) {
         startDataRowIdx = 1;
+        const headerPatches: Array<{ range: string; values: string[][] }> = [];
         if (!String(headerRow[11] || '').trim()) {
+          headerPatches.push({ range: `${tabPrefix}!L1`, values: [['ID_APP']] });
+        }
+        if (!String(headerRow[12] || '').trim()) {
+          headerPatches.push({ range: `${tabPrefix}!M1`, values: [['DATA_INSERCAO']] });
+        }
+        if (headerPatches.length > 0) {
           await fetch(
-            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${tabPrefix}!L1`)}?valueInputOption=USER_ENTERED`,
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
             {
-              method: 'PUT',
+              method: 'POST',
               headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-              body: JSON.stringify({ values: [['ID_APP']] })
+              body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data: headerPatches })
             }
           );
         }
@@ -838,16 +881,26 @@ export async function upsertRecordsToSheetsViaOAuth(
           if (isLinkValue(match.pagoOuNao)) {
             rowValues[8] = match.pagoOuNao;
           }
+          // Preserve existing insertion date if already recorded on the sheet
+          if (match.dataInsercao) {
+            rowValues[12] = formatIsoToBr(match.dataInsercao);
+          }
           updateData.push({
-            range: `${tabPrefix}!A${match.rowIndex}:L${match.rowIndex}`,
+            range: `${tabPrefix}!A${match.rowIndex}:M${match.rowIndex}`,
             values: [rowValues]
           });
         } else {
-          // Content is already identical: only backfill column L (ID_APP) if blank, never touching A:K!
+          // Content is already identical: only backfill column L (ID_APP) or M (DATA_INSERCAO) if blank, never touching A:K!
           if (!match.id) {
             idBackfillData.push({
               range: `${tabPrefix}!L${match.rowIndex}`,
               values: [[rec.id]]
+            });
+          }
+          if (!match.dataInsercao && meta.dataInsercao) {
+            idBackfillData.push({
+              range: `${tabPrefix}!M${match.rowIndex}`,
+              values: [[formatIsoToBr(meta.dataInsercao)]]
             });
           }
           skippedCount++;
@@ -857,7 +910,7 @@ export async function upsertRecordsToSheetsViaOAuth(
       }
     }
 
-    // 4. Apply targeted in-place row updates + silent ID_APP cell backfills via batchUpdate (chunks of 100)
+    // 4. Apply targeted in-place row updates + silent ID_APP/DATA_INSERCAO cell backfills via batchUpdate (chunks of 100)
     const allBatchUpdates = [...updateData, ...idBackfillData];
     if (allBatchUpdates.length > 0) {
       const chunkSize = 100;
@@ -886,7 +939,7 @@ export async function upsertRecordsToSheetsViaOAuth(
 
     // 5. Append ONLY truly new rows at the bottom (never touches existing rows!)
     if (appendRows.length > 0) {
-      const appendRange = `${tabPrefix}!A:L`;
+      const appendRange = `${tabPrefix}!A:M`;
       const appendRes = await fetch(
         `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(appendRange)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
         {
@@ -1163,13 +1216,22 @@ export async function testWebAppDirectly(
     return { ok: false, error: result.error };
   }
   const rowCount = Math.max(0, (result.rows?.length || 1) - 1);
-  if (result.version !== '3.0') {
+  if (result.version === '3.1') {
     return {
       ok: true,
       sheetName: result.sheetName,
       rowCount,
       version: result.version,
-      message: `Conectado à aba "${result.sheetName || 'ativa'}" (${rowCount} linhas), mas o script é antigo. Atualize para o código v3.0 (Nova implantação) para evitar duplicidades.`
+      message: `Conexão v3.1 (incremental + DATA_INSERCAO) confirmada! Aba "${result.sheetName || 'ativa'}" (${rowCount} linhas).`
+    };
+  }
+  if (result.version === '3.0') {
+    return {
+      ok: true,
+      sheetName: result.sheetName,
+      rowCount,
+      version: result.version,
+      message: `Conexão v3.0 (incremental) ativa na aba "${result.sheetName || 'ativa'}" (${rowCount} linhas). Atualize para v3.1 se quiser gravar também a coluna DATA_INSERCAO.`
     };
   }
   return {
@@ -1177,7 +1239,7 @@ export async function testWebAppDirectly(
     sheetName: result.sheetName,
     rowCount,
     version: result.version,
-    message: `Conexão v3.0 (incremental) confirmada! Aba "${result.sheetName || 'ativa'}" (${rowCount} linhas).`
+    message: `Conectado à aba "${result.sheetName || 'ativa'}" (${rowCount} linhas), mas o script é antigo. Atualize para o código v3.1 (Nova implantação) para evitar duplicidades.`
   };
 }
 

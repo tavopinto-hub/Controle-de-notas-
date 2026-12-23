@@ -84,7 +84,7 @@ export const SpreadsheetTable: React.FC<SpreadsheetTableProps> = ({
   const [selectedMonth, setSelectedMonth] = useState<string>(currentIsoMonth);
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
-  const [dateField, setDateField] = useState<'dataVencimentoNF' | 'dataContrato' | 'dataPagamento'>('dataVencimentoNF');
+  const [dateField, setDateField] = useState<'dataVencimentoNF' | 'dataContrato' | 'dataPagamento' | 'criadoEm'>('dataVencimentoNF');
   const [selectedCaptadorFilter, setSelectedCaptadorFilter] = useState<string>('ALL');
   const [isPdfModalOpen, setIsPdfModalOpen] = useState(false);
   const [copiedToSheets, setCopiedToSheets] = useState(false);
@@ -119,16 +119,18 @@ export const SpreadsheetTable: React.FC<SpreadsheetTableProps> = ({
 
   const getRecordIsoMonth = (
     rec: CommissionRecord,
-    field: 'dataVencimentoNF' | 'dataContrato' | 'dataPagamento' = 'dataVencimentoNF'
+    field: 'dataVencimentoNF' | 'dataContrato' | 'dataPagamento' | 'criadoEm' = 'dataVencimentoNF'
   ): string => {
-    const val = rec[field] || rec.dataVencimentoNF || rec.dataContrato;
-    if (!val) return '';
-    if (val.includes('-')) {
-      const parts = val.split('-');
+    const rawVal = field === 'criadoEm'
+      ? (rec.criadoEm || '').slice(0, 10)
+      : (rec[field] || rec.dataVencimentoNF || rec.dataContrato);
+    if (!rawVal) return '';
+    if (rawVal.includes('-')) {
+      const parts = rawVal.split('-');
       if (parts.length >= 2) return `${parts[0]}-${parts[1].padStart(2, '0')}`;
     }
-    if (val.includes('/')) {
-      const parts = val.split('/');
+    if (rawVal.includes('/')) {
+      const parts = rawVal.split('/');
       if (parts.length === 3) return `${parts[2]}-${parts[1].padStart(2, '0')}`;
     }
     return '';
@@ -284,12 +286,18 @@ export const SpreadsheetTable: React.FC<SpreadsheetTableProps> = ({
   }, [records]);
 
   const dateFilteredRecords = yearFilteredRecords.filter(rec => {
-    const recordDate = rec[dateField] || rec.dataVencimentoNF;
-    if (!recordDate) return false;
+    const rawRecordDate = dateField === 'criadoEm'
+      ? (rec.criadoEm || '').slice(0, 10)
+      : (rec[dateField] || rec.dataVencimentoNF);
+    if (!rawRecordDate) {
+      // When filtering specifically by insertion date, exclude legacy rows with no insertion date
+      if (dateField === 'criadoEm' && (startDate || endDate || selectedMonth !== 'ALL')) return false;
+      return !startDate && !endDate;
+    }
 
-    let isoDate = recordDate;
-    if (recordDate.includes('/')) {
-      const parts = recordDate.split('/');
+    let isoDate = rawRecordDate;
+    if (rawRecordDate.includes('/')) {
+      const parts = rawRecordDate.split('/');
       if (parts.length === 3) {
         isoDate = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
       }
@@ -701,6 +709,7 @@ export const SpreadsheetTable: React.FC<SpreadsheetTableProps> = ({
               className="h-8 px-2.5 bg-white border border-zinc-200 rounded-lg text-zinc-700 text-xs font-medium focus:outline-none focus:border-zinc-400 cursor-pointer"
             >
               <option value="dataVencimentoNF">Vencimento da NF</option>
+              <option value="criadoEm">Data de inserção</option>
               <option value="dataContrato">Data do contrato</option>
               <option value="dataPagamento">Data do pagamento</option>
             </select>
@@ -853,7 +862,15 @@ export const SpreadsheetTable: React.FC<SpreadsheetTableProps> = ({
                 </div>
 
                 <div className="flex items-center justify-between text-xs pt-1">
-                  <span className="text-zinc-400 truncate max-w-[160px]">
+                  <span className="text-zinc-400 truncate max-w-[190px]">
+                    {record.criadoEm ? (
+                      <>
+                        <span className="font-mono tabular-nums text-zinc-500">
+                          Ins. {formatDate(record.criadoEm.slice(0, 10))}
+                        </span>
+                        <span className="mx-1 text-zinc-300">·</span>
+                      </>
+                    ) : null}
                     {record.tipoContrato || record.observacoes || 'Sem observações'}
                   </span>
                   <div className="flex items-center gap-1">
@@ -932,13 +949,23 @@ export const SpreadsheetTable: React.FC<SpreadsheetTableProps> = ({
               <th className="py-3 px-3 min-w-[105px]">Pagamento</th>
               <th className="py-3 px-3 text-center min-w-[105px]">Status</th>
               <th className="py-3 px-3 min-w-[130px]">Obs</th>
+              <th
+                onClick={() => handleSort('criadoEm')}
+                className="py-3 px-3 cursor-pointer hover:text-zinc-900 transition min-w-[105px] whitespace-nowrap"
+                title="Data em que esta comissão foi inserida no aplicativo"
+              >
+                <div className="inline-flex items-center gap-1">
+                  <span>Inserido em</span>
+                  <ArrowUpDown className="w-3 h-3 text-zinc-400" />
+                </div>
+              </th>
               <th className="py-3 pl-2 pr-5 text-right min-w-[95px]">Ações</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-100 text-zinc-700">
             {filteredRecords.length === 0 ? (
               <tr>
-                <td colSpan={13} className="py-14 text-center text-sm text-zinc-500">
+                <td colSpan={14} className="py-14 text-center text-sm text-zinc-500">
                   Nenhum registro encontrado com os filtros selecionados.
                 </td>
               </tr>
@@ -1056,6 +1083,11 @@ export const SpreadsheetTable: React.FC<SpreadsheetTableProps> = ({
                     {/* Obs */}
                     <td className="py-3.5 px-3 text-zinc-400 max-w-[160px] truncate" title={record.observacoes}>
                       {record.observacoes || '—'}
+                    </td>
+
+                    {/* Data de inserção */}
+                    <td className="py-3.5 px-3 font-mono tabular-nums text-zinc-500 whitespace-nowrap">
+                      {record.criadoEm ? formatDate(record.criadoEm.slice(0, 10)) : <span className="text-zinc-300">—</span>}
                     </td>
 
                     {/* Actions */}

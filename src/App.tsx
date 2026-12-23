@@ -32,6 +32,7 @@ import {
   deleteRecordFromSheetsViaWebApp,
   parseSheetMatrixToRecords,
   mergeSheetRecordsWithAppRecords,
+  filterRecordsInsertedSince,
   UpsertSyncResult
 } from './utils/sheetsClient';
 import {
@@ -977,11 +978,28 @@ export default function App() {
     }
     if (!hasSheetWriteCredentials()) {
       setIsSheetsModalOpen(true);
-      showToast('Configure o Apps Script v3.0 ou conecte sua conta Google para enviar somente este lote.', 'info');
+      showToast('Configure o Apps Script v3.1 ou conecte sua conta Google para enviar somente este lote.', 'info');
       return;
     }
     await handleSyncToSheets(pendingPasteRecords, true);
   }, [pendingPasteRecords, hasSheetWriteCredentials, handleSyncToSheets, showToast]);
+
+  // Send ONLY commissions inserted on or after a chosen date (uses DATA_INSERCAO / criadoEm)
+  const handleSendInsertedSince = useCallback(async (sinceIsoDate: string) => {
+    const matched = filterRecordsInsertedSince(recordsRef.current, sinceIsoDate);
+    if (!matched.length) {
+      const msg = 'Nenhuma comissão encontrada a partir dessa data de inserção.';
+      showToast(msg, 'info');
+      return { ok: true, addedCount: 0, updatedCount: 0, skippedCount: 0, message: msg };
+    }
+    if (!hasSheetWriteCredentials()) {
+      setIsSheetsModalOpen(true);
+      const msg = 'Configure o Apps Script v3.1 ou conecte sua conta Google para enviar as comissões novas.';
+      showToast(msg, 'info');
+      return { ok: false, error: msg };
+    }
+    return handleSyncToSheets(matched, true);
+  }, [hasSheetWriteCredentials, handleSyncToSheets, showToast]);
 
   // Trigger Google Sign-In synchronously inside the click gesture (before any await fetch)
   // to prevent browsers/Safari/iframes from blocking the popup or invalidating the request.
@@ -1642,6 +1660,7 @@ export default function App() {
               onSaveSettings={handleUpdateSheetSettings}
               onSyncToSheets={handleSyncToSheets}
               onImportFromSheets={handleImportFromSheets}
+              onSendInsertedSince={handleSendInsertedSince}
               isSyncing={isSheetsSyncing}
               sheetWriteError={sheetWriteError}
               onDeduplicateRecords={handleDeduplicateRecords}
@@ -1687,6 +1706,7 @@ export default function App() {
         onSaveSettings={handleUpdateSheetSettings}
         onSyncToSheets={handleSyncToSheets}
         onImportFromSheets={handleImportFromSheets}
+        onSendInsertedSince={handleSendInsertedSince}
         isSyncing={isSheetsSyncing}
         sheetWriteError={sheetWriteError}
       />

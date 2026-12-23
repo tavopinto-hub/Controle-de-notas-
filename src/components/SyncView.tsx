@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { CommissionRecord, GoogleSheetSettings } from '../types';
 import { googleSignIn, getAuthEnvironmentInfo } from '../lib/googleAuth';
-import { testWebAppDirectly } from '../utils/sheetsClient';
+import { testWebAppDirectly, filterRecordsInsertedSince } from '../utils/sheetsClient';
 import {
   copyDataToClipboardForSheets,
   copyRowsOnlyToClipboardForSheets,
@@ -47,6 +47,7 @@ interface SyncViewProps {
   onSaveSettings: (settings: GoogleSheetSettings) => void;
   onSyncToSheets: (recordsToSync?: CommissionRecord[], isUserInitiated?: boolean, settingsOverride?: GoogleSheetSettings) => Promise<SyncSheetsResult>;
   onImportFromSheets: (options?: { silent?: boolean; settingsOverride?: GoogleSheetSettings }) => Promise<ImportSheetsResult>;
+  onSendInsertedSince?: (sinceIsoDate: string) => Promise<SyncSheetsResult>;
   isSyncing: boolean;
   sheetWriteError?: string | null;
   onDeduplicateRecords: () => void;
@@ -59,6 +60,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
   onSaveSettings,
   onSyncToSheets,
   onImportFromSheets,
+  onSendInsertedSince,
   isSyncing,
   sheetWriteError,
   onDeduplicateRecords,
@@ -72,6 +74,9 @@ export const SyncView: React.FC<SyncViewProps> = ({
   const [isAuthorizing, setIsAuthorizing] = useState(false);
   const [isTestingWebApp, setIsTestingWebApp] = useState(false);
   const [showOverwriteConfirm, setShowOverwriteConfirm] = useState(false);
+  const [insertedSinceDate, setInsertedSinceDate] = useState(() => new Date().toISOString().split('T')[0]);
+
+  const insertedSinceMatches = filterRecordsInsertedSince(records, insertedSinceDate);
 
   useEffect(() => {
     setSheetUrl(sheetSettings.spreadsheetUrl);
@@ -348,6 +353,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
     { col: 'J', name: 'Data do contrato', example: '10/08/2026' },
     { col: 'K', name: 'OBS', example: 'Observações' },
     { col: 'L', name: 'ID_APP', example: 'Chave única para sincronização 2 vias' },
+    { col: 'M', name: 'DATA_INSERCAO', example: '22/12/2026 (Data que entrou no app)' },
   ];
 
   const inputClass =
@@ -456,6 +462,45 @@ export const SyncView: React.FC<SyncViewProps> = ({
           </div>
         </div>
 
+        {/* Send strictly new commissions by insertion date */}
+        {onSendInsertedSince && (
+          <div className="mt-5 pt-5 border-t border-zinc-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-xs font-medium text-zinc-900">Enviar somente inseridas a partir de uma data</p>
+              <p className="text-[11px] text-zinc-500">
+                Usa a coluna <strong className="font-medium text-zinc-700">DATA_INSERCAO (M)</strong> —{' '}
+                <span className="font-mono tabular-nums text-zinc-700">{insertedSinceMatches.length}</span>{' '}
+                {insertedSinceMatches.length === 1 ? 'registro encontrado' : 'registros encontrados'} desde essa data.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <input
+                type="date"
+                value={insertedSinceDate}
+                onChange={(e) => setInsertedSinceDate(e.target.value)}
+                className="h-9 px-2.5 bg-white border border-zinc-200 rounded-lg font-mono text-xs text-zinc-800 focus:outline-none focus:border-zinc-400"
+              />
+              <button
+                type="button"
+                disabled={isSyncing || insertedSinceMatches.length === 0}
+                onClick={async () => {
+                  setStatusMsg(null);
+                  const res = await onSendInsertedSince(insertedSinceDate);
+                  setStatusMsg({
+                    type: res.ok ? 'success' : 'error',
+                    text: res.ok
+                      ? (res.message || `${insertedSinceMatches.length} linha(s) enviada(s) por data de inserção.`)
+                      : (res.error || 'Não foi possível enviar as linhas selecionadas.')
+                  });
+                }}
+                className="h-9 px-3.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium transition disabled:opacity-40 cursor-pointer whitespace-nowrap"
+              >
+                Enviar ({insertedSinceMatches.length})
+              </button>
+            </div>
+          </div>
+        )}
+
         {showOverwriteConfirm && (
           <div className="mt-5 p-4 bg-zinc-50 border border-zinc-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-2.5 text-xs text-zinc-700">
@@ -556,12 +601,12 @@ export const SyncView: React.FC<SyncViewProps> = ({
                   navigator.clipboard.writeText(APPS_SCRIPT_TWO_WAY_CODE);
                   setStatusMsg({
                     type: 'success',
-                    text: 'Código v3.0 (incremental, sem duplicidade) copiado! Cole em Extensões > Apps Script na planilha e clique em Implantar > Nova implantação > App da Web (Qualquer pessoa).'
+                    text: 'Código v3.1 (incremental + coluna DATA_INSERCAO) copiado! Cole em Extensões > Apps Script na planilha e clique em Implantar > Nova implantação > App da Web (Qualquer pessoa).'
                   });
                 }}
                 className="text-xs font-medium text-zinc-600 hover:text-zinc-900 underline underline-offset-2 cursor-pointer"
               >
-                Copiar código v3.0
+                Copiar código v3.1
               </button>
             </div>
             <div className="flex gap-2">
