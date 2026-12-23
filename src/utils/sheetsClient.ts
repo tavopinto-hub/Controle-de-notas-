@@ -1076,16 +1076,22 @@ export async function upsertRecordsToSheetsViaOAuth(
     let skippedCount = 0;
 
     const findMatch = (meta: ReturnType<typeof extractRecordMeta>) => {
-      const byId = liveRows.find((sr) => sr.id && sr.id === meta.id && !usedSheetRowNums.has(sr.rowIndex));
+      // 1. Exact ID_APP match (only when non-empty and row matches same installment/month)
+      const byId = liveRows.find(
+        (sr) =>
+          sr.id &&
+          sr.id === meta.id &&
+          !usedSheetRowNums.has(sr.rowIndex) &&
+          (!sr.parcela || sr.parcela === meta.parcela)
+      );
       if (byId) return byId;
+      // 2. Strict fingerprint (month + value + clube + atleta + parcela + tipo + agente)
       const byStrict = liveRows.find((sr) => sr.strict === meta.strict && !usedSheetRowNums.has(sr.rowIndex));
       if (byStrict) return byStrict;
+      // 3. Loose fingerprint (exact full date + value + clube + atleta + parcela)
       const byLoose = liveRows.find((sr) => sr.loose === meta.loose && !usedSheetRowNums.has(sr.rowIndex));
       if (byLoose) return byLoose;
-      if (sheetNaturalCount.get(meta.natural) === 1 && incomingNaturalCount.get(meta.natural) === 1) {
-        const byNat = liveRows.find((sr) => sr.natural === meta.natural && !usedSheetRowNums.has(sr.rowIndex));
-        if (byNat) return byNat;
-      }
+      // Never match on value-free natural key — prevents overwriting 1/6 with 6/6 or different values!
       return undefined;
     };
 
@@ -1320,10 +1326,34 @@ export async function fetchSheetMatrixViaWebApp(
   }
 }
 
+const webAppVersionCache = new Map<string, { version: string; checkedAt: number }>();
+
+async function verifyWebAppSupportsDynamicColumns(webAppUrl: string): Promise<{ ok: boolean; version?: string; error?: string }> {
+  const key = webAppUrl.trim();
+  const cached = webAppVersionCache.get(key);
+  // Cache confirmed v3.2 for 5 minutes; always re-check older versions quickly so upgrades take effect immediately
+  if (cached && cached.version === '3.2' && Date.now() - cached.checkedAt < 5 * 60 * 1000) {
+    return { ok: true, version: cached.version };
+  }
+  const probe = await fetchSheetMatrixViaWebApp(key);
+  if (!probe.ok) {
+    return { ok: false, error: probe.error };
+  }
+  const ver = probe.version || '';
+  webAppVersionCache.set(key, { version: ver, checkedAt: Date.now() });
+  if (ver === '3.2') {
+    return { ok: true, version: ver };
+  }
+  return {
+    ok: false,
+    version: ver,
+    error: `Seu Apps Script está na versão antiga (${ver || 'v1/v2'}), que desloca colunas como Agente (J), OBS (L) e Parcelas (G). Gravação automática bloqueada para proteger sua planilha — copie o código v3.2 na aba Sincronização e crie uma "Nova implantação".`
+  };
+}
+
 /**
  * Incremental upsert via Apps Script WebApp (action: "upsert").
- * Sends structured records so v3.2 maps columns dynamically (never overwriting Agente or OBS!),
- * plus fallback row array compatible with v3.0/v3.1.
+ * Verifies v3.2 dynamic column mapping before writing so outdated scripts cannot corrupt Agente/OBS/Parcelas.
  */
 export async function upsertRecordsToSheetsViaWebApp(
   webAppUrl: string,
@@ -1333,6 +1363,10 @@ export async function upsertRecordsToSheetsViaWebApp(
   try {
     if (!recordsToUpsert.length) {
       return { ok: true, addedCount: 0, updatedCount: 0, skippedCount: 0, updatedRows: 0 };
+    }
+    const verCheck = await verifyWebAppSupportsDynamicColumns(webAppUrl);
+    if (!verCheck.ok) {
+      return { ok: false, error: verCheck.error };
     }
     const rows = recordsToUpsert.map((r) => formatRecordForSheetsApi(r, false));
     const recordsPayload = recordsToUpsert.map((r) => {

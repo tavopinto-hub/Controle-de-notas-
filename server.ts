@@ -1511,7 +1511,7 @@ app.post("/api/sheets/read", async (req, res) => {
           const escapedTab = tabTitle.replace(/'/g, "''");
           const response = await sheets.spreadsheets.values.get({
             spreadsheetId: cleanId,
-            range: `'${escapedTab}'!A1:L2000`,
+            range: `'${escapedTab}'!A:Z`,
             valueRenderOption: 'FORMATTED_VALUE'
           });
           if (Array.isArray(response.data.values) && response.data.values.length > 0) {

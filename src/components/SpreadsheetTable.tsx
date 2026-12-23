@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   Download, FileSpreadsheet, Search, Plus, Trash2, Edit2, CheckCircle2,
   AlertTriangle, Clock, ArrowUpDown, Send, FileText, CopyX, UserCheck,
-  ChevronLeft, ChevronRight, X, FileDown, Copy, Check, MoreHorizontal, SlidersHorizontal
+  ChevronLeft, ChevronRight, X, FileDown, Copy, Check, MoreHorizontal, SlidersHorizontal, RefreshCw
 } from 'lucide-react';
 import { CommissionRecord, StatusNF, StatusPagamento } from '../types';
 import { formatCurrency, formatDate, exportToExcel, exportToCSV } from '../utils/excel';
@@ -59,6 +59,8 @@ interface SpreadsheetTableProps {
   onViewRecordDetail: (record: CommissionRecord) => void;
   onDeduplicateRecords?: () => void;
   onSeparateAtletas?: () => void;
+  onRefreshFromSheets?: () => void;
+  isRefreshingSheets?: boolean;
 }
 
 export const SpreadsheetTable: React.FC<SpreadsheetTableProps> = ({
@@ -73,7 +75,9 @@ export const SpreadsheetTable: React.FC<SpreadsheetTableProps> = ({
   onOpenEmailModal,
   onViewRecordDetail,
   onDeduplicateRecords,
-  onSeparateAtletas
+  onSeparateAtletas,
+  onRefreshFromSheets,
+  isRefreshingSheets = false
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [internalTab, setInternalTab] = useState<'all' | 'nao_emitida' | 'fora_prazo' | 'emitida' | 'nao_autorizada' | 'pago'>('all');
@@ -277,7 +281,7 @@ export const SpreadsheetTable: React.FC<SpreadsheetTableProps> = ({
   const [sortAsc, setSortAsc] = useState(true);
 
   const yearFilteredRecords = records.filter(rec => {
-    if (selectedYear === 'ALL') return true;
+    if (selectedYear === 'ALL' || selectedMonth !== 'ALL') return true;
     return getRecordYear(rec) === selectedYear;
   });
 
@@ -440,6 +444,19 @@ export const SpreadsheetTable: React.FC<SpreadsheetTableProps> = ({
 
         {/* Calm Actions Toolbar */}
         <div className="flex flex-wrap items-center gap-2">
+          {onRefreshFromSheets && (
+            <button
+              type="button"
+              onClick={onRefreshFromSheets}
+              disabled={isRefreshingSheets}
+              title="Puxar dados atualizados direto da planilha Google"
+              className="inline-flex items-center gap-1.5 px-3 h-9 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-xs font-medium transition cursor-pointer whitespace-nowrap disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-zinc-500 ${isRefreshingSheets ? 'animate-spin' : ''}`} />
+              <span>{isRefreshingSheets ? 'Atualizando...' : 'Atualizar'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleExportPdf}

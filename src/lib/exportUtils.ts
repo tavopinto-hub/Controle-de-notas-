@@ -449,21 +449,17 @@ function doPost(e) {
       var matchIdx = -1;
       for (var j = 0; j < existing.length; j++) {
         if (usedRows[j]) continue;
-        if (incId && String(existing[j][map.idApp] || "").trim() === incId) { matchIdx = j; break; }
+        if (incId && String(existing[j][map.idApp] || "").trim() === incId &&
+            parseParcKey_(existing[j][map.parcelas]) === parseParcKey_(incoming[map.parcelas])) {
+          matchIdx = j;
+          break;
+        }
       }
       if (matchIdx === -1) {
         for (var j2 = 0; j2 < existing.length; j2++) {
           if (usedRows[j2]) continue;
           if (buildStrictFp_(existing[j2], map) === incStrict) { matchIdx = j2; break; }
         }
-      }
-      if (matchIdx === -1) {
-        var natMatches = [];
-        for (var j3 = 0; j3 < existing.length; j3++) {
-          if (usedRows[j3]) continue;
-          if (buildNaturalFp_(existing[j3], map) === incNat) natMatches.push(j3);
-        }
-        if (natMatches.length === 1) matchIdx = natMatches[0];
       }
 
       if (matchIdx !== -1) {

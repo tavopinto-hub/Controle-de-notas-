@@ -486,7 +486,7 @@ export default function App() {
           activeSettings.sheetName,
           activeToken
         );
-        if (directOAuth.ok && Array.isArray(directOAuth.rows)) {
+        if (directOAuth.ok && Array.isArray(directOAuth.rows) && directOAuth.rows.length > 1) {
           serverResponded = true;
           serverSource = 'oauth-direct';
           loadedRecords = parseSheetMatrixToRecords(directOAuth.rows);
@@ -495,35 +495,39 @@ export default function App() {
             clearCachedAccessToken();
             serverAuthRequired = true;
           }
-          serverError = directOAuth.error;
+          if (directOAuth.error) serverError = directOAuth.error;
         }
       }
 
-      // 2. Direct Browser Apps Script WebApp ?action=read
+      // 2. Direct Browser Public CSV Export (reads 100% of rows; avoids gviz 11-row truncation and stale WebApp deployments)
+      if (!serverResponded && activeSettings.spreadsheetId) {
+        try {
+          const csvRecords = await fetchSheetRecordsDirectly(activeSettings.spreadsheetId, gid);
+          if (csvRecords.length > 0) {
+            loadedRecords = csvRecords;
+            serverResponded = true;
+            serverSource = 'csv-direct';
+            serverError = undefined;
+          }
+        } catch (directErr: any) {
+          if (!silent) console.warn('Direct Google Sheets fetch skipped:', directErr);
+          serverError = directErr?.message || serverError;
+        }
+      }
+
+      // 3. Direct Browser Apps Script WebApp ?action=read (for private sheets without OAuth)
       if (!serverResponded && activeSettings.webAppUrl) {
         const webAppRes = await fetchSheetMatrixViaWebApp(
           activeSettings.webAppUrl,
           activeSettings.sheetName
         );
-        if (webAppRes.ok && Array.isArray(webAppRes.rows)) {
+        if (webAppRes.ok && Array.isArray(webAppRes.rows) && webAppRes.rows.length > 1) {
           serverResponded = true;
           serverSource = 'webapp-direct';
           loadedRecords = parseSheetMatrixToRecords(webAppRes.rows);
+          serverError = undefined;
         } else if (webAppRes.error) {
           serverWebAppWarning = webAppRes.error;
-        }
-      }
-
-      // 3. Direct Browser Public CSV Export (reads 100% of rows; avoids gviz 11-row truncation!)
-      if (!serverResponded && activeSettings.spreadsheetId) {
-        try {
-          loadedRecords = await fetchSheetRecordsDirectly(activeSettings.spreadsheetId, gid);
-          serverResponded = true;
-          serverSource = 'csv-direct';
-          serverError = undefined;
-        } catch (directErr: any) {
-          if (!silent) console.warn('Direct Google Sheets fetch skipped:', directErr);
-          serverError = directErr?.message || serverError;
         }
       }
 
@@ -1567,6 +1571,8 @@ export default function App() {
               onViewRecordDetail={handleOpenEditRecord}
               onDeduplicateRecords={handleDeduplicateRecords}
               onSeparateAtletas={handleSeparateAtletas}
+              onRefreshFromSheets={() => handleImportFromSheets({ silent: false })}
+              isRefreshingSheets={isSheetsSyncing}
             />
           </div>
         )}
