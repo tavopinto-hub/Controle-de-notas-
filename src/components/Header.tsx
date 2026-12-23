@@ -12,6 +12,7 @@ interface HeaderProps {
   onOpenNotifications: () => void;
   unreadCount: number;
   cloudStatus?: 'connecting' | 'synced' | 'error';
+  pendingCount?: number;
   onForceCloudSync?: () => void;
 }
 
@@ -23,23 +24,30 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenNotifications,
   unreadCount,
   cloudStatus = 'synced',
+  pendingCount = 0,
   onForceCloudSync,
 }) => {
   const isSheetsConnected = Boolean(sheetSettings?.accessToken || sheetSettings?.webAppUrl);
 
-  const cloudLabel =
-    cloudStatus === 'error'
-      ? 'Reconectando'
-      : cloudStatus === 'connecting'
-        ? 'Sincronizando'
-        : 'Nuvem ativa';
+  const statusLabel =
+    cloudStatus === 'connecting'
+      ? 'Atualizando'
+      : pendingCount > 0
+        ? `${pendingCount} pendente${pendingCount === 1 ? '' : 's'}`
+        : cloudStatus === 'error'
+          ? 'Erro na planilha'
+          : isSheetsConnected
+            ? 'Planilha ativa'
+            : 'Leitura ativa';
 
-  const cloudDotClass =
-    cloudStatus === 'error'
-      ? 'bg-rose-500'
-      : cloudStatus === 'connecting'
+  const statusDotClass =
+    cloudStatus === 'connecting'
+      ? 'bg-amber-500'
+      : pendingCount > 0
         ? 'bg-amber-500'
-        : 'bg-emerald-500';
+        : cloudStatus === 'error'
+          ? 'bg-rose-500'
+          : 'bg-emerald-500';
 
   return (
     <header className="bg-white/95 backdrop-blur-xs border-b border-zinc-200 sticky top-0 z-30">
@@ -62,11 +70,11 @@ export const Header: React.FC<HeaderProps> = ({
             <button
               type="button"
               onClick={onForceCloudSync}
-              title="Clique para sincronizar com a nuvem e a planilha"
+              title="Clique para sincronizar agora com a planilha Google"
               className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-500 hover:text-zinc-900 transition cursor-pointer whitespace-nowrap"
             >
-              <span className={`w-1.5 h-1.5 rounded-full ${cloudDotClass}`} />
-              <span>{cloudLabel}</span>
+              <span className={`w-1.5 h-1.5 rounded-full ${statusDotClass}`} />
+              <span>{statusLabel}</span>
             </button>
           </div>
         </div>
@@ -76,10 +84,10 @@ export const Header: React.FC<HeaderProps> = ({
           <button
             type="button"
             onClick={onForceCloudSync}
-            title="Sincronizar com a nuvem"
+            title="Sincronizar agora com a planilha Google"
             className="sm:hidden inline-flex items-center justify-center w-9 h-9 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-600 cursor-pointer"
           >
-            <span className={`w-2 h-2 rounded-full ${cloudDotClass}`} />
+            <span className={`w-2 h-2 rounded-full ${statusDotClass}`} />
           </button>
 
           {/* Google Sheets Button */}

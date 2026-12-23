@@ -237,7 +237,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
       }
       setStatusMsg({
         type: 'success',
-        text: `${testRes.text} ${importRes.message || 'Configurações salvas para iPhone, iPad e PC.'}`
+        text: `${testRes.text} ${importRes.message || 'Planilha espelhada diretamente no app.'}`
       });
       return;
     }
@@ -255,7 +255,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
 
     setStatusMsg({
       type: 'info',
-      text: 'Configurações salvas na nuvem. Para gravar automaticamente na planilha, configure o Apps Script ou entre com Google.'
+      text: 'Configurações salvas. Para gravar automaticamente na planilha, configure o Apps Script v3.2 ou entre com Google.'
     });
   };
 
@@ -300,7 +300,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
         } else {
           setStatusMsg({
             type: 'success',
-            text: result.message || 'Leitura do Google Sheets concluída e sincronizada com a nuvem.'
+            text: result.message || 'Leitura direta do Google Sheets concluída.'
           });
         }
       } else {
@@ -352,11 +352,12 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
     { col: 'F', name: 'NF', example: 'NF-00123 / Não emitida' },
     { col: 'G', name: 'Parcelas', example: '1/3, 2/3' },
     { col: 'H', name: 'Pagamento', example: '20/08/2026 / Pendente' },
-    { col: 'I', name: 'PAGO OU NÃO', example: 'SIM (PAGO) / NÃO' },
-    { col: 'J', name: 'Data do contrato', example: '10/08/2026' },
-    { col: 'K', name: 'OBS', example: 'Observações' },
-    { col: 'L', name: 'ID_APP', example: 'Identificador único' },
-    { col: 'M', name: 'DATA_INSERCAO', example: '22/12/2026 (Data de entrada no app)' },
+    { col: 'I', name: 'Upload contrato CBF', example: 'SIM (PAGO) / NÃO / Link' },
+    { col: 'J', name: 'Agente', example: 'Andre, MMB' },
+    { col: 'K', name: 'Data do contrato', example: '10/08/2026' },
+    { col: 'L', name: 'OBS', example: 'Observações' },
+    { col: 'M', name: 'ID_APP', example: 'Identificador único' },
+    { col: 'N', name: 'DATA_INSERCAO', example: '22/12/2026 (Data de entrada no app)' },
   ];
 
   const inputClass =
@@ -368,9 +369,9 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
         {/* Header */}
         <div className="px-6 py-4 flex items-center justify-between border-b border-zinc-100">
           <div>
-            <h3 className="text-base font-semibold text-zinc-900">Google Sheets (2 vias)</h3>
+            <h3 className="text-base font-semibold text-zinc-900">Google Sheets (fonte principal)</h3>
             <p className="text-xs text-zinc-500 mt-0.5">
-              Sincronização entre aplicativo, planilha, iPhone e iPad
+              Espelha a planilha diretamente e grava apenas alterações incrementais
             </p>
           </div>
           <button
@@ -390,7 +391,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
               <div>
                 <h4 className="text-xs font-semibold text-zinc-900">Conexão oficial Google</h4>
                 <p className="text-xs text-zinc-500 mt-0.5">
-                  Autorize sua conta neste aparelho ou use o link Apps Script abaixo para iPhone e iPad.
+                  Autorize sua conta Google ou configure a URL do Apps Script v3.2 abaixo para gravar automaticamente.
                 </p>
               </div>
               <button
@@ -456,7 +457,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-xs font-medium text-zinc-700">
-                URL do Apps Script 2 vias (recomendado para iPhone e iPad)
+                URL do Apps Script v3.2 (gravação automática sem pop-up)
               </label>
                 <button
                 type="button"
@@ -464,12 +465,12 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
                   navigator.clipboard.writeText(APPS_SCRIPT_TWO_WAY_CODE);
                   setStatusMsg({
                     type: 'success',
-                    text: 'Código v3.1 (incremental + coluna DATA_INSERCAO) copiado! Cole em Extensões > Apps Script na planilha e clique em Implantar > Nova implantação.'
+                    text: 'Código v3.2 (mapeamento dinâmico + incremental) copiado! Cole em Extensões > Apps Script na planilha e clique em Implantar > Nova implantação.'
                   });
                 }}
                 className="text-xs font-medium text-zinc-600 hover:text-zinc-900 underline underline-offset-2 cursor-pointer"
               >
-                Copiar código Apps Script v3.1
+                Copiar código Apps Script v3.2
               </button>
             </div>
 
@@ -492,7 +493,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
             </div>
 
             <ol className="text-[11px] text-zinc-500 list-decimal list-inside space-y-0.5 leading-relaxed">
-              <li>Na planilha, abra <strong className="text-zinc-700 font-medium">Extensões &gt; Apps Script</strong> e cole o código v3.1 copiado.</li>
+              <li>Na planilha, abra <strong className="text-zinc-700 font-medium">Extensões &gt; Apps Script</strong> e cole o código v3.2 copiado.</li>
               <li>Clique em <strong className="text-zinc-700 font-medium">Implantar &gt; Nova implantação &gt; App da Web</strong> (obrigatório ao atualizar de versão antiga).</li>
               <li>Executar como: <strong className="text-zinc-700 font-medium">Eu</strong> · Acesso: <strong className="text-zinc-700 font-medium">Qualquer pessoa</strong>.</li>
               <li>Cole a URL gerada acima e salve.</li>
@@ -590,7 +591,7 @@ export const GoogleSheetsModal: React.FC<GoogleSheetsModalProps> = ({
                 <p className="font-medium text-zinc-900">Enviar somente inseridas a partir de:</p>
                 <p className="text-[11px] text-zinc-500 mt-0.5">
                   <span className="font-mono tabular-nums text-zinc-700">{insertedSinceMatches.length}</span>{' '}
-                  {insertedSinceMatches.length === 1 ? 'registro encontrado' : 'registros encontrados'} pela coluna DATA_INSERCAO (M).
+                  {insertedSinceMatches.length === 1 ? 'registro encontrado' : 'registros encontrados'} pela coluna DATA_INSERCAO.
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">

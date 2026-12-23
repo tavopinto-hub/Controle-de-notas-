@@ -210,7 +210,7 @@ export const PendingPastePanel: React.FC<PendingPastePanelProps> = ({
       {/* Expandable preview table */}
       {isExpanded && (
         <div className="border-t border-zinc-100 overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs min-w-[780px]">
+          <table className="w-full text-left border-collapse text-xs min-w-[880px]">
             <thead>
               <tr className="bg-zinc-50 text-zinc-500 border-b border-zinc-200 font-medium">
                 {GOOGLE_SHEETS_HEADERS.slice(0, 7).map((header) => (
@@ -218,6 +218,7 @@ export const PendingPastePanel: React.FC<PendingPastePanelProps> = ({
                 ))}
                 <th className="py-2 px-3 whitespace-nowrap">Pagamento</th>
                 <th className="py-2 px-3 whitespace-nowrap">Status</th>
+                <th className="py-2 px-3 whitespace-nowrap">Agente</th>
                 <th className="py-2 px-3 whitespace-nowrap">Inserido em</th>
                 <th className="py-2 px-3 w-10 text-center" aria-label="Remover" />
               </tr>
@@ -236,6 +237,7 @@ export const PendingPastePanel: React.FC<PendingPastePanelProps> = ({
                     <td className="py-2 px-3 font-mono tabular-nums text-zinc-600 whitespace-nowrap">{row[6]}</td>
                     <td className="py-2 px-3 text-zinc-600 whitespace-nowrap">{row[7]}</td>
                     <td className="py-2 px-3 text-zinc-600 whitespace-nowrap">{row[8]}</td>
+                    <td className="py-2 px-3 text-zinc-600 max-w-[120px] truncate">{row[9] || '-'}</td>
                     <td className="py-2 px-3 font-mono tabular-nums text-zinc-500 whitespace-nowrap">
                       {rec.criadoEm ? formatDateBr(rec.criadoEm.slice(0, 10)) : '—'}
                     </td>

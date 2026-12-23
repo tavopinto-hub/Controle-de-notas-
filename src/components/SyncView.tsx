@@ -50,6 +50,8 @@ interface SyncViewProps {
   onSendInsertedSince?: (sinceIsoDate: string) => Promise<SyncSheetsResult>;
   isSyncing: boolean;
   sheetWriteError?: string | null;
+  pendingCount?: number;
+  onSendPending?: () => void;
   onDeduplicateRecords: () => void;
   onSeparateAtletas: () => void;
 }
@@ -63,6 +65,8 @@ export const SyncView: React.FC<SyncViewProps> = ({
   onSendInsertedSince,
   isSyncing,
   sheetWriteError,
+  pendingCount = 0,
+  onSendPending,
   onDeduplicateRecords,
   onSeparateAtletas,
 }) => {
@@ -234,7 +238,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
       }
       setStatusMsg({
         type: 'success',
-        text: `${testRes.text} ${importRes.message || 'Configurações salvas para todos os dispositivos.'}`
+        text: `${testRes.text} ${importRes.message || 'Configurações salvas neste navegador.'}`
       });
       return;
     }
@@ -252,7 +256,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
 
     setStatusMsg({
       type: 'info',
-      text: 'Configurações salvas na nuvem. Configure o Apps Script ou entre com Google para gravar automaticamente na planilha.'
+      text: 'Configurações salvas. Configure o Apps Script v3.2 ou entre com Google para gravar automaticamente na planilha.'
     });
   };
 
@@ -297,7 +301,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
         } else {
           setStatusMsg({
             type: 'success',
-            text: result.message || 'Dados lidos da planilha e atualizados no aplicativo e na nuvem.',
+            text: result.message || 'Planilha espelhada diretamente no aplicativo.',
           });
         }
       } else {
@@ -349,11 +353,12 @@ export const SyncView: React.FC<SyncViewProps> = ({
     { col: 'F', name: 'NF', example: 'NF-00123 / Não emitida' },
     { col: 'G', name: 'Parcelas', example: '1/3, 2/3' },
     { col: 'H', name: 'Pagamento', example: '20/08/2026 / Pendente' },
-    { col: 'I', name: 'PAGO OU NÃO', example: 'SIM (PAGO) / NÃO' },
-    { col: 'J', name: 'Data do contrato', example: '10/08/2026' },
-    { col: 'K', name: 'OBS', example: 'Observações' },
-    { col: 'L', name: 'ID_APP', example: 'Chave única para sincronização 2 vias' },
-    { col: 'M', name: 'DATA_INSERCAO', example: '22/12/2026 (Data que entrou no app)' },
+    { col: 'I', name: 'Upload contrato CBF', example: 'SIM (PAGO) / NÃO / Link' },
+    { col: 'J', name: 'Agente', example: 'Andre, MMB' },
+    { col: 'K', name: 'Data do contrato', example: '10/08/2026' },
+    { col: 'L', name: 'OBS', example: 'Observações' },
+    { col: 'M', name: 'ID_APP', example: 'Chave única (detectada automaticamente)' },
+    { col: 'N', name: 'DATA_INSERCAO', example: '22/12/2026 (Data que entrou no app)' },
   ];
 
   const inputClass =
@@ -387,7 +392,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
             </h2>
 
             <p className="text-sm text-zinc-500 leading-relaxed">
-              Tudo que você registra ou altera no app (iPhone, iPad ou computador) é salvo na nuvem e sincronizado com a sua planilha Google.
+              A planilha Google é a fonte principal do app. Toda leitura reflete exatamente o que está na planilha, e novos registros criados aqui ficam protegidos localmente até serem gravados lá.
             </p>
 
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 text-xs text-zinc-400 font-mono">
@@ -401,6 +406,18 @@ export const SyncView: React.FC<SyncViewProps> = ({
           </div>
 
           <div className="flex flex-col gap-2 w-full lg:w-64 shrink-0">
+            {pendingCount > 0 && onSendPending && (
+              <button
+                type="button"
+                onClick={onSendPending}
+                disabled={isSyncing}
+                className="inline-flex items-center justify-center gap-2 h-10 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium transition disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                <span>{isSyncing ? 'Enviando...' : `Enviar ${pendingCount} pendente${pendingCount === 1 ? '' : 's'}`}</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setShowOverwriteConfirm(true)}
@@ -468,7 +485,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
             <div className="space-y-0.5">
               <p className="text-xs font-medium text-zinc-900">Enviar somente inseridas a partir de uma data</p>
               <p className="text-[11px] text-zinc-500">
-                Usa a coluna <strong className="font-medium text-zinc-700">DATA_INSERCAO (M)</strong> —{' '}
+                Usa a coluna <strong className="font-medium text-zinc-700">DATA_INSERCAO</strong> —{' '}
                 <span className="font-mono tabular-nums text-zinc-700">{insertedSinceMatches.length}</span>{' '}
                 {insertedSinceMatches.length === 1 ? 'registro encontrado' : 'registros encontrados'} desde essa data.
               </p>
@@ -559,7 +576,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
           <div>
             <h3 className="text-sm font-semibold text-zinc-900">Configurações da planilha</h3>
             <p className="text-xs text-zinc-500 mt-0.5">
-              Compartilhado automaticamente entre iPhone, iPad e computador.
+              Salvas neste navegador para leitura e alimentação direta da planilha.
             </p>
           </div>
 
@@ -601,12 +618,12 @@ export const SyncView: React.FC<SyncViewProps> = ({
                   navigator.clipboard.writeText(APPS_SCRIPT_TWO_WAY_CODE);
                   setStatusMsg({
                     type: 'success',
-                    text: 'Código v3.1 (incremental + coluna DATA_INSERCAO) copiado! Cole em Extensões > Apps Script na planilha e clique em Implantar > Nova implantação > App da Web (Qualquer pessoa).'
+                    text: 'Código v3.2 (mapeamento dinâmico + incremental) copiado! Cole em Extensões > Apps Script na planilha e clique em Implantar > Nova implantação > App da Web (Qualquer pessoa).'
                   });
                 }}
                 className="text-xs font-medium text-zinc-600 hover:text-zinc-900 underline underline-offset-2 cursor-pointer"
               >
-                Copiar código v3.1
+                Copiar código v3.2
               </button>
             </div>
             <div className="flex gap-2">
@@ -627,7 +644,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
               </button>
             </div>
             <p className="text-[11px] text-zinc-500 leading-relaxed">
-              Sincroniza iPhone, iPad e PC enviando apenas novidades (sem duplicar). Ao atualizar de versão antiga, crie uma nova implantação.
+              Detecta automaticamente os títulos da linha 1 (respeitando Agente em J, Data em K e OBS em L) e envia apenas novidades sem duplicar. Ao atualizar, crie uma nova implantação.
             </p>
           </div>
 
@@ -715,13 +732,19 @@ export const SyncView: React.FC<SyncViewProps> = ({
               <p className="text-xs text-zinc-500 mt-0.5">Ferramentas de limpeza e organização</p>
             </div>
 
-            <div className="p-4 bg-zinc-50 border border-zinc-200 rounded-xl">
+            <div className="p-4 bg-zinc-50 border border-zinc-200 rounded-xl space-y-1.5">
               <div className="flex items-center justify-between text-xs">
-                <span className="text-zinc-500">Registros na nuvem</span>
+                <span className="text-zinc-500">Registros espelhados</span>
                 <span className="font-mono tabular-nums font-semibold text-zinc-900">{records.length}</span>
               </div>
-              <p className="text-[11px] text-zinc-400 mt-1">
-                Compartilhados entre iPhone, iPad e computador.
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-zinc-500">Pendentes de envio</span>
+                <span className={`font-mono tabular-nums font-semibold ${pendingCount > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
+                  {pendingCount}
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-400 pt-1">
+                Lidos diretamente do Google Sheets (novos registros locais ficam protegidos até o envio).
               </p>
             </div>
 
@@ -753,7 +776,7 @@ export const SyncView: React.FC<SyncViewProps> = ({
           </div>
 
           <p className="text-[11px] text-zinc-400 leading-relaxed pt-3 border-t border-zinc-100">
-            Qualquer dispositivo acessando este aplicativo compartilha a mesma base em tempo real.
+            A planilha oficial no Google Sheets é sempre a base principal deste aplicativo.
           </p>
         </div>
       </div>
